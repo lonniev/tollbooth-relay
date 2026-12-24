@@ -1,3 +1,16 @@
+# Tollbooth DPYC Relay
+
+This is a fork of [Nosflare](https://github.com/Spl0itable/nosflare) by Spl0itable (MIT). It runs as `wss://relay.tollbooth-dpyc.org`, the first-party relay for the Tollbooth DPYC fleet: Secure Courier and AgenticPay Watch/iPad NIP-17 DMs, fleet coordination, and the eXcalibur archive. Upstream history and the MIT `LICENSE` are unchanged. The Tollbooth changes are in `src/tollbooth.ts` plus small hooks marked `Tollbooth DPYC`.
+
+- **D1 write allowlist.** Pubkeys in `allowed_pubkeys` may write. A `*/15` cron fills the table from `https://tollbooth-dpyc.org/.well-known/nostr.json`. A failed fetch never wipes it.
+- **Open gift wraps.** Any pubkey may write kind `1059` and kind `5`, rate-limited per client IP. A kind-1059 REQ must carry `#p`, and wraps are never sent to subscriptions that don't name the recipient. The p-tagged recipient may delete a wrap (NIP-59).
+- **NIP-42 AUTH off at launch** (`ENABLE_AUTH = "false"`). Turning it on is a one-line change.
+- **Pay-to-relay off** (`PAY_TO_RELAY_ENABLED = "false"`).
+
+Deploy steps are in **[DEPLOY.md](DEPLOY.md)**. Tests: `npm test`.
+
+---
+
 ![Nosflare](images/nosflare.png)
 
 # Nosflare

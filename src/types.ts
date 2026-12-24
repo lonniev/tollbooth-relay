@@ -56,6 +56,15 @@ export interface QueryResult {
 export interface Env {
   RELAY_DATABASE: D1Database;
   RELAY_WEBSOCKET: DurableObjectNamespace;
+  // Tollbooth DPYC [vars] (strings; see src/tollbooth.ts resolveRuntimeFlags)
+  ENABLE_AUTH?: string;
+  PAY_TO_RELAY_ENABLED?: string;
+  WRITE_ALLOWLIST_ENABLED?: string;
+  NIP05_SOURCE_URL?: string;
+  EXTRA_ALLOWED_PUBKEYS?: string;
+  GIFT_WRAP_IP_LIMIT_PER_MIN?: string;
+  // Secret (wrangler secret put ADMIN_TOKEN); enables POST /admin/sync-allowlist
+  ADMIN_TOKEN?: string;
 }
 
 // Durable Object types
@@ -77,6 +86,8 @@ export interface WebSocketSession {
   authenticatedPubkeys: Set<string>;
   // Pay-to-relay: cached per-session, checked at AUTH time
   hasPaid?: boolean;
+  // Tollbooth DPYC: client IP (CF-Connecting-IP) for the open-kind write limiter
+  ip?: string;
 }
 
 export class RateLimiter {

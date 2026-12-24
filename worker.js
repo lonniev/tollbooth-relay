@@ -68,19 +68,21 @@ __export(config_exports, {
   relayInfo: () => relayInfo,
   relayNpub: () => relayNpub
 });
-var relayNpub = "npub16jdfqgazrkapk0yrqm9rdxlnys7ck39c7zmdzxtxqlmmpxg04r0sd733sv";
-var PAY_TO_RELAY_ENABLED = true;
+var relayNpub = "npub1d999638gqpn8c594teklxtxva0uvxdng80q3ycyqvldjdl457c7qcrq64z";
+var PAY_TO_RELAY_ENABLED = false;
 var RELAY_ACCESS_PRICE_SATS = 212121;
-var AUTH_REQUIRED = true;
+var AUTH_REQUIRED = false;
 var AUTH_TIMEOUT_MS = 6e5;
 var relayInfo = {
-  name: "Nosflare",
-  description: "A serverless Nostr relay through Cloudflare Worker and D1 database",
-  pubkey: "d49a9023a21dba1b3c8306ca369bf3243d8b44b8f0b6d1196607f7b0990fa8df",
-  contact: "lux@fed.wtf",
-  supported_nips: [1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 25, 28, 33, 40, 42, 57],
-  software: "https://github.com/Spl0itable/nosflare",
-  version: "7.9.45",
+  name: "Tollbooth DPYC Relay",
+  description: "First-party Nostr relay for the Tollbooth DPYC fleet: Secure Courier and AgenticPay NIP-17 DMs, fleet coordination, and the eXcalibur archive. Writes are limited to Tollbooth DPYC NIP-05 pubkeys; NIP-59 gift wraps are open to any sender and readable only with a #p filter. Based on Nosflare (MIT).",
+  pubkey: "694a5d44e800667c50b55e6df32cccebf8c336683bc112608067db26feb4f63c",
+  // lonnie-patron@tollbooth-dpyc.org
+  contact: "lonnie-patron@tollbooth-dpyc.org",
+  // 42 and 57 are removed at runtime by buildRelayInfo() when AUTH / pay-to-relay are off.
+  supported_nips: [1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 25, 28, 33, 40, 42, 57, 59],
+  software: "https://github.com/lonniev/tollbooth-relay",
+  version: "7.9.45-tollbooth.1",
   icon: "https://raw.githubusercontent.com/Spl0itable/nosflare/main/images/flare.png",
   // Optional fields (uncomment as needed):
   // banner: "https://example.com/banner.jpg",
@@ -124,8 +126,7 @@ var relayInfo = {
   // }
 };
 var nip05Users = {
-  "Luxas": "d49a9023a21dba1b3c8306ca369bf3243d8b44b8f0b6d1196607f7b0990fa8df"
-  // ... more NIP-05 verified users
+  // Tollbooth DPYC NIP-05 names are served from tollbooth-dpyc.org, not from the relay host.
 };
 var enableAntiSpam = false;
 var enableGlobalDuplicateCheck = false;
@@ -2241,10 +2242,10 @@ function weierstrassN(params, extraOpts = {}) {
         return this;
       if (clearCofactor)
         return clearCofactor(_Point, this);
-      return this.multiplyUnsafe(cofactor);
+      return cofactor < Fn.ORDER ? this.multiplyUnsafe(cofactor) : wnaf._unsafeLadder(this, cofactor);
     }
     isSmallOrder() {
-      return this.multiplyUnsafe(cofactor).is0();
+      return this.clearCofactor().is0();
     }
     toBytes(isCompressed = true) {
       _abool2(isCompressed, "isCompressed");
@@ -2780,15 +2781,9 @@ function sqrtMod(y) {
 __name(sqrtMod, "sqrtMod");
 var Fpk1 = Field(secp256k1_CURVE.p, { sqrt: sqrtMod });
 var secp256k1 = createCurve({ ...secp256k1_CURVE, Fp: Fpk1, lowS: true, endo: secp256k1_ENDO }, sha256);
-var TAGGED_HASH_PREFIXES = {};
 function taggedHash(tag, ...messages) {
-  let tagP = TAGGED_HASH_PREFIXES[tag];
-  if (tagP === void 0) {
-    const tagH = sha256(utf8ToBytes(tag));
-    tagP = concatBytes(tagH, tagH);
-    TAGGED_HASH_PREFIXES[tag] = tagP;
-  }
-  return sha256(concatBytes(tagP, ...messages));
+  const tagH = sha256(utf8ToBytes(tag));
+  return sha256(concatBytes(tagH, tagH, ...messages));
 }
 __name(taggedHash, "taggedHash");
 var pointToBytes = /* @__PURE__ */ __name((point) => point.toBytes(true).slice(1), "pointToBytes");
@@ -2905,10 +2900,299 @@ var schnorr = /* @__PURE__ */ (() => {
   };
 })();
 
+// src/tollbooth.ts
+var GIFT_WRAP_KIND = 1059;
+var DELETION_KIND = 5;
+var DEFAULT_NIP05_SOURCE_URL = "https://tollbooth-dpyc.org/.well-known/nostr.json";
+function parseFlag(value, fallback) {
+  if (value === void 0 || value === null)
+    return fallback;
+  const v = String(value).trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(v))
+    return true;
+  if (["0", "false", "no", "off", ""].includes(v))
+    return false;
+  return fallback;
+}
+__name(parseFlag, "parseFlag");
+function resolveRuntimeFlags(env) {
+  const e = env || {};
+  const limit = Number.parseInt(e.GIFT_WRAP_IP_LIMIT_PER_MIN ?? "", 10);
+  return {
+    authRequired: parseFlag(e.ENABLE_AUTH, false),
+    payToRelay: parseFlag(e.PAY_TO_RELAY_ENABLED, false),
+    writeAllowlist: parseFlag(e.WRITE_ALLOWLIST_ENABLED, true),
+    giftWrapIpLimitPerMin: Number.isFinite(limit) && limit > 0 ? limit : 30
+  };
+}
+__name(resolveRuntimeFlags, "resolveRuntimeFlags");
+var HEX64 = /^[0-9a-f]{64}$/;
+function normalizePubkey(value) {
+  if (typeof value !== "string")
+    return null;
+  const v = value.trim().toLowerCase();
+  return HEX64.test(v) ? v : null;
+}
+__name(normalizePubkey, "normalizePubkey");
+function parsePubkeyList(value) {
+  if (!value)
+    return [];
+  const out = /* @__PURE__ */ new Set();
+  for (const part of value.split(/[\s,]+/)) {
+    const pk = normalizePubkey(part);
+    if (pk)
+      out.add(pk);
+  }
+  return [...out];
+}
+__name(parsePubkeyList, "parsePubkeyList");
+function extractNip05Pubkeys(doc) {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    throw new Error("nostr.json is not an object");
+  }
+  const names = doc.names;
+  if (!names || typeof names !== "object" || Array.isArray(names)) {
+    throw new Error('nostr.json has no "names" object');
+  }
+  const out = /* @__PURE__ */ new Map();
+  for (const [name, raw] of Object.entries(names)) {
+    const pk = normalizePubkey(raw);
+    if (pk)
+      out.set(name, pk);
+  }
+  return out;
+}
+__name(extractNip05Pubkeys, "extractNip05Pubkeys");
+var ALLOWLIST_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS allowed_pubkeys (
+    pubkey TEXT PRIMARY KEY,
+    name TEXT,
+    source TEXT NOT NULL DEFAULT 'manual',
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_allowed_pubkeys_source ON allowed_pubkeys(source)`
+];
+async function ensureAllowlistTable(db) {
+  for (const sql of ALLOWLIST_SCHEMA) {
+    await db.prepare(sql).run();
+  }
+}
+__name(ensureAllowlistTable, "ensureAllowlistTable");
+async function syncAllowlist(db, opts = {}) {
+  const sourceUrl = opts.sourceUrl || DEFAULT_NIP05_SOURCE_URL;
+  const doFetch = opts.fetchImpl || fetch;
+  const now = Math.floor((opts.now ? opts.now() : Date.now()) / 1e3);
+  const extra = opts.extraPubkeys || [];
+  await ensureAllowlistTable(db);
+  if (extra.length > 0) {
+    await db.batch(extra.map(
+      (pk) => db.prepare(
+        `INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at) VALUES (?, NULL, 'env', ?)
+         ON CONFLICT(pubkey) DO UPDATE SET updated_at = excluded.updated_at`
+      ).bind(pk, now)
+    ));
+  }
+  let names;
+  try {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : void 0;
+    const timer = controller ? setTimeout(() => controller.abort(), opts.timeoutMs ?? 1e4) : void 0;
+    let res;
+    try {
+      res = await doFetch(sourceUrl, {
+        headers: { Accept: "application/json" },
+        redirect: "manual",
+        signal: controller?.signal
+      });
+    } finally {
+      if (timer !== void 0)
+        clearTimeout(timer);
+    }
+    if (!res.ok)
+      throw new Error(`HTTP ${res.status} from ${sourceUrl}`);
+    names = extractNip05Pubkeys(await res.json());
+    if (names.size === 0)
+      throw new Error("nostr.json contained no valid hex pubkeys");
+  } catch (err) {
+    return { ok: false, synced: 0, extra: extra.length, removed: 0, error: String(err?.message || err) };
+  }
+  const upserts = [...names.entries()].map(
+    ([name, pk]) => db.prepare(
+      `INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at) VALUES (?, ?, 'nip05', ?)
+       ON CONFLICT(pubkey) DO UPDATE SET
+         name = excluded.name,
+         source = CASE WHEN allowed_pubkeys.source = 'manual' THEN 'manual' ELSE 'nip05' END,
+         updated_at = excluded.updated_at`
+    ).bind(pk, name, now)
+  );
+  for (let i = 0; i < upserts.length; i += 50) {
+    await db.batch(upserts.slice(i, i + 50));
+  }
+  const current = new Set(names.values());
+  const existing = await db.prepare(`SELECT pubkey FROM allowed_pubkeys WHERE source = 'nip05'`).all();
+  const stale = existing.results.map((r) => r.pubkey).filter((pk) => !current.has(pk) && !extra.includes(pk));
+  if (stale.length > 0) {
+    await db.batch(stale.map((pk) => db.prepare(`DELETE FROM allowed_pubkeys WHERE pubkey = ? AND source = 'nip05'`).bind(pk)));
+  }
+  return { ok: true, synced: names.size, extra: extra.length, removed: stale.length };
+}
+__name(syncAllowlist, "syncAllowlist");
+async function loadAllowedPubkeys(db) {
+  const rows = await db.prepare("SELECT pubkey FROM allowed_pubkeys").all();
+  return new Set(rows.results.map((r) => r.pubkey));
+}
+__name(loadAllowedPubkeys, "loadAllowedPubkeys");
+var _AllowlistCache = class _AllowlistCache {
+  constructor(loader, bootstrap, ttlMs = 5 * 60 * 1e3, now = () => Date.now()) {
+    this.loader = loader;
+    this.bootstrap = bootstrap;
+    this.ttlMs = ttlMs;
+    this.now = now;
+    this.set = null;
+    this.loadedAt = 0;
+    this.inflight = null;
+  }
+  async has(pubkey) {
+    await this.refreshIfStale();
+    return this.set ? this.set.has(pubkey) : false;
+  }
+  invalidate() {
+    this.loadedAt = 0;
+  }
+  async refreshIfStale() {
+    if (this.set && this.now() - this.loadedAt < this.ttlMs)
+      return;
+    if (!this.inflight) {
+      this.inflight = (async () => {
+        try {
+          let next = await this.loader();
+          if (next.size === 0) {
+            try {
+              await this.bootstrap();
+            } catch (e) {
+              console.error("allowlist bootstrap sync failed:", e);
+            }
+            next = await this.loader();
+          }
+          if (next.size > 0 || !this.set)
+            this.set = next;
+          this.loadedAt = this.now();
+        } catch (e) {
+          console.error("allowlist load failed; keeping last good set:", e);
+          if (this.set)
+            this.loadedAt = this.now() - this.ttlMs + 3e4;
+        } finally {
+          this.inflight = null;
+        }
+      })();
+    }
+    await this.inflight;
+  }
+};
+__name(_AllowlistCache, "AllowlistCache");
+var AllowlistCache = _AllowlistCache;
+function isOpenWriteKind(kind) {
+  return kind === GIFT_WRAP_KIND || kind === DELETION_KIND;
+}
+__name(isOpenWriteKind, "isOpenWriteKind");
+var _FixedWindowLimiter = class _FixedWindowLimiter {
+  constructor(max, windowMs = 6e4, now = () => Date.now(), maxKeys = 1e4) {
+    this.max = max;
+    this.windowMs = windowMs;
+    this.now = now;
+    this.maxKeys = maxKeys;
+    this.windows = /* @__PURE__ */ new Map();
+  }
+  allow(key) {
+    const t = this.now();
+    const w = this.windows.get(key);
+    if (!w || t - w.start >= this.windowMs) {
+      if (this.windows.size >= this.maxKeys)
+        this.sweep(t);
+      this.windows.set(key, { start: t, count: 1 });
+      return true;
+    }
+    if (w.count >= this.max)
+      return false;
+    w.count++;
+    return true;
+  }
+  sweep(t) {
+    for (const [k, w] of this.windows) {
+      if (t - w.start >= this.windowMs)
+        this.windows.delete(k);
+    }
+    if (this.windows.size >= this.maxKeys)
+      this.windows.clear();
+  }
+};
+__name(_FixedWindowLimiter, "FixedWindowLimiter");
+var FixedWindowLimiter = _FixedWindowLimiter;
+function filterPValues(filter) {
+  const v = filter["#p"];
+  return Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.length > 0) : [];
+}
+__name(filterPValues, "filterPValues");
+function giftWrapFilterError(filters) {
+  for (const f of filters) {
+    if (Array.isArray(f?.kinds) && f.kinds.includes(GIFT_WRAP_KIND) && filterPValues(f).length === 0) {
+      return "restricted: kind 1059 (gift wrap) subscriptions require a #p filter";
+    }
+  }
+  return null;
+}
+__name(giftWrapFilterError, "giftWrapFilterError");
+function giftWrapVisible(event, filters, authRequired, authenticatedPubkeys) {
+  if (event.kind !== GIFT_WRAP_KIND)
+    return true;
+  const recipients = new Set(event.tags.filter((t) => t[0] === "p" && typeof t[1] === "string").map((t) => t[1]));
+  for (const f of filters) {
+    for (const p of filterPValues(f)) {
+      if (!recipients.has(p))
+        continue;
+      if (authRequired && !authenticatedPubkeys.has(p))
+        continue;
+      return true;
+    }
+  }
+  return false;
+}
+__name(giftWrapVisible, "giftWrapVisible");
+function canDeleteEvent(target, deleterPubkey) {
+  if (target.pubkey === deleterPubkey)
+    return true;
+  if (target.kind !== GIFT_WRAP_KIND)
+    return false;
+  let tags = [];
+  try {
+    tags = typeof target.tags === "string" ? JSON.parse(target.tags) : target.tags;
+  } catch {
+    return false;
+  }
+  return Array.isArray(tags) && tags.some((t) => Array.isArray(t) && t[0] === "p" && t[1] === deleterPubkey);
+}
+__name(canDeleteEvent, "canDeleteEvent");
+function buildRelayInfo(base, flags) {
+  const nips = new Set(base.supported_nips);
+  if (!flags.authRequired)
+    nips.delete(42);
+  if (!flags.payToRelay)
+    nips.delete(57);
+  return {
+    ...base,
+    supported_nips: [...nips].sort((a, b) => a - b),
+    limitation: {
+      ...base.limitation || {},
+      auth_required: flags.authRequired,
+      payment_required: flags.payToRelay,
+      restricted_writes: flags.writeAllowlist || flags.payToRelay
+    }
+  };
+}
+__name(buildRelayInfo, "buildRelayInfo");
+
 // src/relay-worker.ts
 var {
   relayInfo: relayInfo2,
-  PAY_TO_RELAY_ENABLED: PAY_TO_RELAY_ENABLED2,
   RELAY_ACCESS_PRICE_SATS: RELAY_ACCESS_PRICE_SATS2,
   relayNpub: relayNpub2,
   nip05Users: nip05Users2,
@@ -2938,6 +3222,11 @@ async function initializeDatabase(db) {
       )
     `).run();
   } catch (_) {
+  }
+  try {
+    await ensureAllowlistTable(dropSession);
+  } catch (e) {
+    console.error("allowed_pubkeys init error:", e);
   }
   const cleanupDone = await dropSession.prepare(
     "SELECT value FROM system_config WHERE key = 'cleanup_v1' LIMIT 1"
@@ -3226,7 +3515,7 @@ function shouldCheckForDuplicates(kind) {
 }
 __name(shouldCheckForDuplicates, "shouldCheckForDuplicates");
 async function hasPaidForRelay(pubkey, env) {
-  if (!PAY_TO_RELAY_ENABLED2)
+  if (!resolveRuntimeFlags(env).payToRelay)
     return true;
   try {
     const session = env.RELAY_DATABASE.withSession("first-unconstrained");
@@ -3620,11 +3909,12 @@ async function processDeletionEvent(event, env) {
     try {
       const ownerPlaceholders = deletedEventIds.map(() => "?").join(",");
       const ownerResult = await session.prepare(
-        `SELECT id, pubkey FROM events WHERE id IN (${ownerPlaceholders})`
+        `SELECT id, pubkey, kind, tags FROM events WHERE id IN (${ownerPlaceholders})`
       ).bind(...deletedEventIds).all();
       const eventOwners = /* @__PURE__ */ new Map();
       for (const row of ownerResult.results) {
-        eventOwners.set(row.id, row.pubkey);
+        const target = { pubkey: row.pubkey, kind: Number(row.kind), tags: row.tags };
+        eventOwners.set(row.id, canDeleteEvent(target, event.pubkey) ? event.pubkey : row.pubkey);
       }
       for (const eventId of deletedEventIds) {
         const ownerPubkey = eventOwners.get(eventId);
@@ -4295,8 +4585,9 @@ async function queryEvents(filters, bookmark, env) {
   }
 }
 __name(queryEvents, "queryEvents");
-function handleRelayInfoRequest(request) {
-  const responseInfo = { ...relayInfo2 };
+function handleRelayInfoRequest(request, env) {
+  const PAY_TO_RELAY_ENABLED2 = resolveRuntimeFlags(env).payToRelay;
+  const responseInfo = buildRelayInfo(relayInfo2, resolveRuntimeFlags(env));
   if (PAY_TO_RELAY_ENABLED2) {
     const url = new URL(request.url);
     responseInfo.payments_url = `${url.protocol}//${url.host}`;
@@ -4315,7 +4606,8 @@ function handleRelayInfoRequest(request) {
   });
 }
 __name(handleRelayInfoRequest, "handleRelayInfoRequest");
-function serveLandingPage() {
+function serveLandingPage(env) {
+  const PAY_TO_RELAY_ENABLED2 = resolveRuntimeFlags(env).payToRelay;
   const payToRelaySection = PAY_TO_RELAY_ENABLED2 ? `
     <div class="pay-section" id="paySection">
       <p style="margin-bottom: 1rem;">Pay to access this relay:</p>
@@ -5143,10 +5435,41 @@ async function pruneOldEvents(session, targetSizeBytes) {
   return { eventsDeleted: totalEventsDeleted, finalSizeBytes: currentSize };
 }
 __name(pruneOldEvents, "pruneOldEvents");
+async function runAllowlistSync(env) {
+  const result = await syncAllowlist(env.RELAY_DATABASE, {
+    sourceUrl: env.NIP05_SOURCE_URL,
+    extraPubkeys: parsePubkeyList(env.EXTRA_ALLOWED_PUBKEYS)
+  });
+  if (result.ok) {
+    console.log(`Allowlist sync ok: ${result.synced} nip05, ${result.extra} env, ${result.removed} removed`);
+  } else {
+    console.error(`Allowlist sync failed, keeping existing rows: ${result.error}`);
+  }
+  return result;
+}
+__name(runAllowlistSync, "runAllowlistSync");
+async function handleAdminSync(request, env) {
+  const token = env.ADMIN_TOKEN;
+  const auth = request.headers.get("Authorization") || "";
+  if (!token || request.method !== "POST" || auth !== `Bearer ${token}`) {
+    return new Response("Not found", { status: 404 });
+  }
+  const result = await runAllowlistSync(env);
+  return new Response(JSON.stringify(result), {
+    status: result.ok ? 200 : 502,
+    headers: { "Content-Type": "application/json" }
+  });
+}
+__name(handleAdminSync, "handleAdminSync");
+var ALLOWLIST_CRON = "*/15 * * * *";
 var relay_worker_default = {
   async fetch(request, env, ctx) {
     try {
       const url = new URL(request.url);
+      const PAY_TO_RELAY_ENABLED2 = resolveRuntimeFlags(env).payToRelay;
+      if (url.pathname === "/admin/sync-allowlist") {
+        return await handleAdminSync(request, env);
+      }
       if (request.method === "POST" && url.searchParams.has("notify-zap") && PAY_TO_RELAY_ENABLED2) {
         return await handlePaymentNotification(request, env);
       }
@@ -5165,12 +5488,12 @@ var relay_worker_default = {
           newUrl.searchParams.set("doName", doName);
           return stub.fetch(new Request(newUrl, request));
         } else if (request.headers.get("Accept") === "application/nostr+json") {
-          return handleRelayInfoRequest(request);
+          return handleRelayInfoRequest(request, env);
         } else {
           ctx.waitUntil(
             initializeDatabase(env.RELAY_DATABASE).catch((e) => console.error("DB init error:", e))
           );
-          return serveLandingPage();
+          return serveLandingPage(env);
         }
       } else if (url.pathname === "/.well-known/nostr.json") {
         return handleNIP05Request(url);
@@ -5186,6 +5509,13 @@ var relay_worker_default = {
   },
   // Scheduled handler for 24hr database maintenance (runs daily at 00:00 UTC)
   async scheduled(event, env, ctx) {
+    try {
+      await runAllowlistSync(env);
+    } catch (error) {
+      console.error("Allowlist sync threw:", error);
+    }
+    if (event.cron === ALLOWLIST_CRON)
+      return;
     console.log("Running scheduled 24hr database maintenance...");
     try {
       const session = env.RELAY_DATABASE.withSession("first-primary");
@@ -5240,6 +5570,15 @@ var _RelayWebSocket = class _RelayWebSocket {
     this.IDLE_TIMEOUT = 5 * 60 * 1e3;
     // 5 minutes
     this.lastActivityTime = Date.now();
+    this.flags = resolveRuntimeFlags(env);
+    this.allowlist = new AllowlistCache(
+      () => loadAllowedPubkeys(env.RELAY_DATABASE),
+      () => syncAllowlist(env.RELAY_DATABASE, {
+        sourceUrl: env.NIP05_SOURCE_URL,
+        extraPubkeys: parsePubkeyList(env.EXTRA_ALLOWED_PUBKEYS)
+      })
+    );
+    this.openKindLimiter = new FixedWindowLimiter(this.flags.giftWrapIpLimitPerMin);
     this.state = state;
     this.sessions = /* @__PURE__ */ new Map();
     this.env = env;
@@ -5563,6 +5902,7 @@ var _RelayWebSocket = class _RelayWebSocket {
     const [client, server] = Object.values(webSocketPair);
     const sessionId = crypto.randomUUID();
     const host = request.headers.get("host") || url.host;
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
     const session = {
       id: sessionId,
       webSocket: server,
@@ -5571,8 +5911,9 @@ var _RelayWebSocket = class _RelayWebSocket {
       reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
       bookmark: "first-unconstrained",
       host,
-      challenge: AUTH_REQUIRED ? this.generateAuthChallenge() : void 0,
-      authenticatedPubkeys: /* @__PURE__ */ new Set()
+      challenge: this.flags.authRequired ? this.generateAuthChallenge() : void 0,
+      authenticatedPubkeys: /* @__PURE__ */ new Set(),
+      ip
     };
     this.sessions.set(sessionId, session);
     const attachment = {
@@ -5582,11 +5923,12 @@ var _RelayWebSocket = class _RelayWebSocket {
       doName: this.doName,
       // NIP-42: Persist auth state for hibernation survival
       authenticatedPubkeys: [],
-      challenge: session.challenge
+      challenge: session.challenge,
+      ip
     };
     server.serializeAttachment(attachment);
     this.state.acceptWebSocket(server);
-    if (AUTH_REQUIRED && session.challenge) {
+    if (this.flags.authRequired && session.challenge) {
       this.sendAuth(server, session.challenge);
     }
     this.lastActivityTime = Date.now();
@@ -5623,13 +5965,14 @@ var _RelayWebSocket = class _RelayWebSocket {
         bookmark: attachment.bookmark,
         host: attachment.host,
         // NIP-42: Restore challenge from attachment, or generate new one if not present
-        challenge: attachment.challenge || (AUTH_REQUIRED ? this.generateAuthChallenge() : void 0),
+        challenge: attachment.challenge || (this.flags.authRequired ? this.generateAuthChallenge() : void 0),
         authenticatedPubkeys: restoredPubkeys,
         // Restore payment status from attachment (survives hibernation)
-        hasPaid: attachment.hasPaid
+        hasPaid: attachment.hasPaid,
+        ip: attachment.ip
       };
       this.sessions.set(attachment.sessionId, session);
-      if (AUTH_REQUIRED && !isAuthenticated && session.challenge) {
+      if (this.flags.authRequired && !isAuthenticated && session.challenge) {
         this.sendAuth(ws, session.challenge);
       }
     }
@@ -5650,7 +5993,8 @@ var _RelayWebSocket = class _RelayWebSocket {
         doName: this.doName,
         hasPaid: session.hasPaid,
         authenticatedPubkeys: Array.from(session.authenticatedPubkeys),
-        challenge: session.challenge
+        challenge: session.challenge,
+        ip: session.ip
       };
       ws.serializeAttachment(updatedAttachment);
     } catch (error) {
@@ -5752,7 +6096,7 @@ var _RelayWebSocket = class _RelayWebSocket {
         this.sendOK(session.webSocket, event.id, false, "invalid: kind 22242 events are for authentication only");
         return;
       }
-      if (AUTH_REQUIRED) {
+      if (this.flags.authRequired) {
         if (session.authenticatedPubkeys.size === 0) {
           this.sendOK(session.webSocket, event.id, false, "auth-required: authenticate to publish events");
           return;
@@ -5769,13 +6113,21 @@ var _RelayWebSocket = class _RelayWebSocket {
           return;
         }
       }
+      const writerAllowed = await this.isWriterAllowed(event.pubkey);
+      if (!writerAllowed && isOpenWriteKind(event.kind)) {
+        if (!this.openKindLimiter.allow(session.ip || "unknown")) {
+          console.log(`Open-kind IP rate limit exceeded for ${session.ip} (kind ${event.kind})`);
+          this.sendOK(session.webSocket, event.id, false, "rate-limited: too many gift wraps from this address, slow down");
+          return;
+        }
+      }
       const isValidSignature = await verifyEventSignature(event);
       if (!isValidSignature) {
         console.error(`Signature verification failed for event ${event.id}`);
         this.sendOK(session.webSocket, event.id, false, "invalid: signature verification failed");
         return;
       }
-      if (PAY_TO_RELAY_ENABLED && event.kind !== 1059) {
+      if (this.flags.payToRelay && event.kind !== 1059) {
         let hasPaid = await this.getCachedPaymentStatus(event.pubkey);
         if (hasPaid === null) {
           hasPaid = await hasPaidForRelay(event.pubkey, this.env);
@@ -5791,7 +6143,7 @@ var _RelayWebSocket = class _RelayWebSocket {
           return;
         }
       }
-      if (event.kind !== 1059 && !isPubkeyAllowed(event.pubkey)) {
+      if (!writerAllowed && !isOpenWriteKind(event.kind)) {
         console.error(`Event denied. Pubkey ${event.pubkey} is not allowed.`);
         this.sendOK(session.webSocket, event.id, false, "blocked: pubkey not allowed");
         return;
@@ -5837,7 +6189,7 @@ var _RelayWebSocket = class _RelayWebSocket {
       this.sendError(session.webSocket, "Invalid subscription ID: must be non-empty string of max 64 chars");
       return;
     }
-    if (AUTH_REQUIRED && session.authenticatedPubkeys.size === 0) {
+    if (this.flags.authRequired && session.authenticatedPubkeys.size === 0) {
       this.sendClosed(session.webSocket, subscriptionId, "auth-required: authentication required to subscribe");
       return;
     }
@@ -5889,6 +6241,11 @@ var _RelayWebSocket = class _RelayWebSocket {
         filter.limit = 500;
       }
     }
+    const giftWrapError = giftWrapFilterError(filters);
+    if (giftWrapError) {
+      this.sendClosed(session.webSocket, subscriptionId, giftWrapError);
+      return;
+    }
     session.subscriptions.set(subscriptionId, filters);
     await this.saveSubscriptions(session.id, session.subscriptions);
     console.log(`New subscription ${subscriptionId} for session ${session.id} on DO ${this.doName}`);
@@ -5898,6 +6255,8 @@ var _RelayWebSocket = class _RelayWebSocket {
         session.bookmark = result.bookmark;
       }
       for (const event of result.events) {
+        if (!giftWrapVisible(event, filters, this.flags.authRequired, session.authenticatedPubkeys))
+          continue;
         this.sendEvent(session.webSocket, subscriptionId, event);
       }
       this.sendEOSE(session.webSocket, subscriptionId);
@@ -5978,7 +6337,7 @@ var _RelayWebSocket = class _RelayWebSocket {
         return;
       }
       session.authenticatedPubkeys.add(authEvent.pubkey);
-      if (PAY_TO_RELAY_ENABLED) {
+      if (this.flags.payToRelay) {
         const paid = await hasPaidForRelay(authEvent.pubkey, this.env);
         if (paid !== null) {
           session.hasPaid = paid;
@@ -6013,14 +6372,15 @@ var _RelayWebSocket = class _RelayWebSocket {
           reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
           bookmark: attachment.bookmark,
           host: attachment.host,
-          challenge: attachment.challenge || (AUTH_REQUIRED ? this.generateAuthChallenge() : void 0),
+          challenge: attachment.challenge || (this.flags.authRequired ? this.generateAuthChallenge() : void 0),
           authenticatedPubkeys: new Set(attachment.authenticatedPubkeys || []),
-          hasPaid: attachment.hasPaid
+          hasPaid: attachment.hasPaid,
+          ip: attachment.ip
         };
         this.sessions.set(attachment.sessionId, session);
       }
       for (const [subscriptionId, filters] of session.subscriptions) {
-        if (this.matchesFilters(event, filters)) {
+        if (this.matchesFilters(event, filters) && giftWrapVisible(event, filters, this.flags.authRequired, session.authenticatedPubkeys)) {
           try {
             this.sendEvent(ws, subscriptionId, event);
             broadcastCount++;
@@ -6073,6 +6433,16 @@ var _RelayWebSocket = class _RelayWebSocket {
       console.error(`Failed to broadcast to ${doName}:`, error);
       throw error;
     }
+  }
+  // Tollbooth DPYC: write allowlist = static config Set + D1 allowed_pubkeys (synced from nostr.json)
+  async isWriterAllowed(pubkey) {
+    if (blockedPubkeys.has(pubkey))
+      return false;
+    if (allowedPubkeys.has(pubkey))
+      return true;
+    if (!this.flags.writeAllowlist)
+      return isPubkeyAllowed(pubkey);
+    return await this.allowlist.has(pubkey);
   }
   matchesFilters(event, filters) {
     return filters.some((filter) => this.matchesFilter(event, filter));

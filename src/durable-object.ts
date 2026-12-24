@@ -2,8 +2,6 @@ import { NostrEvent, NostrFilter, RateLimiter, WebSocketSession, Env, DOBroadcas
 import {
   PUBKEY_RATE_LIMIT,
   REQ_RATE_LIMIT,
-  PAY_TO_RELAY_ENABLED,
-  AUTH_REQUIRED,
   AUTH_TIMEOUT_MS,
   isPubkeyAllowed,
   isEventKindAllowed,
@@ -12,6 +10,19 @@ import {
   excludedRateLimitKinds
 } from './config';
 import { verifyEventSignature, hasPaidForRelay, processEvent, queryEvents } from './relay-worker';
+import { allowedPubkeys, blockedPubkeys } from './config';
+import {
+  AllowlistCache,
+  FixedWindowLimiter,
+  RuntimeFlags,
+  giftWrapFilterError,
+  giftWrapVisible,
+  isOpenWriteKind,
+  loadAllowedPubkeys,
+  parsePubkeyList,
+  resolveRuntimeFlags,
+  syncAllowlist,
+} from './tollbooth';
 
 // Session attachment data structure (minimal - auth state stored in session)
 interface SessionAttachment {
@@ -23,6 +34,8 @@ interface SessionAttachment {
   // NIP-42: Persist auth state across hibernation
   authenticatedPubkeys?: string[];
   challenge?: string;
+  // Tollbooth DPYC: client IP for the open-kind write limiter
+  ip?: string;
 }
 
 // Cache entry interface with access tracking
@@ -93,7 +106,21 @@ export class RelayWebSocket implements DurableObject {
     'relay-ME-primary': 'eeur'     // ME redirects to EEUR
   };
 
+  // Tollbooth DPYC: runtime flags, D1 write allowlist, per-IP open-kind limiter
+  private flags: RuntimeFlags;
+  private allowlist: AllowlistCache;
+  private openKindLimiter: FixedWindowLimiter;
+
   constructor(state: DurableObjectState, env: Env) {
+    this.flags = resolveRuntimeFlags(env);
+    this.allowlist = new AllowlistCache(
+      () => loadAllowedPubkeys(env.RELAY_DATABASE as any),
+      () => syncAllowlist(env.RELAY_DATABASE as any, {
+        sourceUrl: env.NIP05_SOURCE_URL,
+        extraPubkeys: parsePubkeyList(env.EXTRA_ALLOWED_PUBKEYS),
+      }),
+    );
+    this.openKindLimiter = new FixedWindowLimiter(this.flags.giftWrapIpLimitPerMin);
     this.state = state;
     this.sessions = new Map();
     this.env = env;
@@ -530,6 +557,8 @@ export class RelayWebSocket implements DurableObject {
     // Create session data
     const sessionId = crypto.randomUUID();
     const host = request.headers.get('host') || url.host;
+    // CF-Connecting-IP is set by Cloudflare's edge and cannot be spoofed by the client
+    const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
 
     // Create session object with NIP-42 auth state
     const session: WebSocketSession = {
@@ -540,8 +569,9 @@ export class RelayWebSocket implements DurableObject {
       reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
       bookmark: 'first-unconstrained',
       host,
-      challenge: AUTH_REQUIRED ? this.generateAuthChallenge() : undefined,
-      authenticatedPubkeys: new Set()
+      challenge: this.flags.authRequired ? this.generateAuthChallenge() : undefined,
+      authenticatedPubkeys: new Set(),
+      ip
     };
     this.sessions.set(sessionId, session);
 
@@ -553,7 +583,8 @@ export class RelayWebSocket implements DurableObject {
       doName: this.doName,
       // NIP-42: Persist auth state for hibernation survival
       authenticatedPubkeys: [],
-      challenge: session.challenge
+      challenge: session.challenge,
+      ip
     };
     server.serializeAttachment(attachment);
 
@@ -561,7 +592,7 @@ export class RelayWebSocket implements DurableObject {
     this.state.acceptWebSocket(server);
 
     // NIP-42: Send AUTH challenge immediately if required
-    if (AUTH_REQUIRED && session.challenge) {
+    if (this.flags.authRequired && session.challenge) {
       this.sendAuth(server, session.challenge);
     }
 
@@ -613,15 +644,16 @@ export class RelayWebSocket implements DurableObject {
         bookmark: attachment.bookmark,
         host: attachment.host,
         // NIP-42: Restore challenge from attachment, or generate new one if not present
-        challenge: attachment.challenge || (AUTH_REQUIRED ? this.generateAuthChallenge() : undefined),
+        challenge: attachment.challenge || (this.flags.authRequired ? this.generateAuthChallenge() : undefined),
         authenticatedPubkeys: restoredPubkeys,
         // Restore payment status from attachment (survives hibernation)
-        hasPaid: attachment.hasPaid
+        hasPaid: attachment.hasPaid,
+        ip: attachment.ip
       };
       this.sessions.set(attachment.sessionId, session);
 
       // Only send AUTH challenge after hibernation if client is NOT already authenticated
-      if (AUTH_REQUIRED && !isAuthenticated && session.challenge) {
+      if (this.flags.authRequired && !isAuthenticated && session.challenge) {
         this.sendAuth(ws, session.challenge);
       }
     }
@@ -647,7 +679,8 @@ export class RelayWebSocket implements DurableObject {
         doName: this.doName,
         hasPaid: session.hasPaid,
         authenticatedPubkeys: Array.from(session.authenticatedPubkeys),
-        challenge: session.challenge
+        challenge: session.challenge,
+        ip: session.ip
       };
       ws.serializeAttachment(updatedAttachment);
 
@@ -782,7 +815,7 @@ export class RelayWebSocket implements DurableObject {
       }
 
       // NIP-42: Check authentication
-      if (AUTH_REQUIRED) {
+      if (this.flags.authRequired) {
         if (session.authenticatedPubkeys.size === 0) {
           // Not authenticated at all
           this.sendOK(session.webSocket, event.id, false, 'auth-required: authenticate to publish events');
@@ -807,6 +840,17 @@ export class RelayWebSocket implements DurableObject {
         }
       }
 
+      // Tollbooth DPYC: open-write kinds (1059 gift wraps, 5 deletions from non-allowlisted keys)
+      // are throttled per client IP, since their throwaway pubkeys make per-pubkey limits useless.
+      const writerAllowed = await this.isWriterAllowed(event.pubkey);
+      if (!writerAllowed && isOpenWriteKind(event.kind)) {
+        if (!this.openKindLimiter.allow(session.ip || 'unknown')) {
+          console.log(`Open-kind IP rate limit exceeded for ${session.ip} (kind ${event.kind})`);
+          this.sendOK(session.webSocket, event.id, false, 'rate-limited: too many gift wraps from this address, slow down');
+          return;
+        }
+      }
+
       // Verify signature
       const isValidSignature = await verifyEventSignature(event);
       if (!isValidSignature) {
@@ -817,7 +861,7 @@ export class RelayWebSocket implements DurableObject {
 
       // Check if pay to relay is enabled
       // Skip for kind 1059 (gift wrap) since the pubkey is a throwaway key with no payment record
-      if (PAY_TO_RELAY_ENABLED && event.kind !== 1059) {
+      if (this.flags.payToRelay && event.kind !== 1059) {
         // Check per-pubkey cache first, then fall back to D1
         let hasPaid = await this.getCachedPaymentStatus(event.pubkey);
 
@@ -840,8 +884,8 @@ export class RelayWebSocket implements DurableObject {
         }
       }
 
-      // Check if pubkey is allowed (bypassed for kind 1059)
-      if (event.kind !== 1059 && !isPubkeyAllowed(event.pubkey)) {
+      // Check if pubkey is allowed (Tollbooth DPYC: D1 allowlist; open-write kinds 1059/5 bypass it)
+      if (!writerAllowed && !isOpenWriteKind(event.kind)) {
         console.error(`Event denied. Pubkey ${event.pubkey} is not allowed.`);
         this.sendOK(session.webSocket, event.id, false, 'blocked: pubkey not allowed');
         return;
@@ -910,7 +954,7 @@ export class RelayWebSocket implements DurableObject {
     }
 
     // NIP-42: Check authentication if required
-    if (AUTH_REQUIRED && session.authenticatedPubkeys.size === 0) {
+    if (this.flags.authRequired && session.authenticatedPubkeys.size === 0) {
       this.sendClosed(session.webSocket, subscriptionId, 'auth-required: authentication required to subscribe');
       return;
     }
@@ -979,6 +1023,13 @@ export class RelayWebSocket implements DurableObject {
       }
     }
 
+    // Tollbooth DPYC: kind 1059 reads must name a recipient via #p (no global gift-wrap scraping)
+    const giftWrapError = giftWrapFilterError(filters);
+    if (giftWrapError) {
+      this.sendClosed(session.webSocket, subscriptionId, giftWrapError);
+      return;
+    }
+
     // Store subscription
     session.subscriptions.set(subscriptionId, filters);
 
@@ -998,6 +1049,8 @@ export class RelayWebSocket implements DurableObject {
 
       // Send events to client
       for (const event of result.events) {
+        // Tollbooth DPYC: never leak kind 1059 to queries that did not ask for its recipient
+        if (!giftWrapVisible(event, filters, this.flags.authRequired, session.authenticatedPubkeys)) continue;
         this.sendEvent(session.webSocket, subscriptionId, event);
       }
 
@@ -1111,7 +1164,7 @@ export class RelayWebSocket implements DurableObject {
       session.authenticatedPubkeys.add(authEvent.pubkey);
 
       // Check payment status at auth time so we don't hit D1 on every EVENT
-      if (PAY_TO_RELAY_ENABLED) {
+      if (this.flags.payToRelay) {
         const paid = await hasPaidForRelay(authEvent.pubkey, this.env);
         if (paid !== null) {
           session.hasPaid = paid;
@@ -1160,15 +1213,17 @@ export class RelayWebSocket implements DurableObject {
           reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
           bookmark: attachment.bookmark,
           host: attachment.host,
-          challenge: attachment.challenge || (AUTH_REQUIRED ? this.generateAuthChallenge() : undefined),
+          challenge: attachment.challenge || (this.flags.authRequired ? this.generateAuthChallenge() : undefined),
           authenticatedPubkeys: new Set(attachment.authenticatedPubkeys || []),
-          hasPaid: attachment.hasPaid
+          hasPaid: attachment.hasPaid,
+          ip: attachment.ip
         };
         this.sessions.set(attachment.sessionId, session);
       }
 
       for (const [subscriptionId, filters] of session.subscriptions) {
-        if (this.matchesFilters(event, filters)) {
+        if (this.matchesFilters(event, filters) &&
+            giftWrapVisible(event, filters, this.flags.authRequired, session.authenticatedPubkeys)) {
           try {
             this.sendEvent(ws, subscriptionId, event);
             broadcastCount++;
@@ -1234,6 +1289,14 @@ export class RelayWebSocket implements DurableObject {
       console.error(`Failed to broadcast to ${doName}:`, error);
       throw error;
     }
+  }
+
+  // Tollbooth DPYC: write allowlist = static config Set + D1 allowed_pubkeys (synced from nostr.json)
+  private async isWriterAllowed(pubkey: string): Promise<boolean> {
+    if (blockedPubkeys.has(pubkey)) return false;
+    if (allowedPubkeys.has(pubkey)) return true;
+    if (!this.flags.writeAllowlist) return isPubkeyAllowed(pubkey);
+    return await this.allowlist.has(pubkey);
   }
 
   private matchesFilters(event: NostrEvent, filters: NostrFilter[]): boolean {
