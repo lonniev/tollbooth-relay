@@ -7,23 +7,28 @@ import { RelayInfo } from './types';
 // Settings below can be configured to your preferences
 
 // Pay to relay
-export const relayNpub = "npub16jdfqgazrkapk0yrqm9rdxlnys7ck39c7zmdzxtxqlmmpxg04r0sd733sv"; // Use your own npub
-export const PAY_TO_RELAY_ENABLED = true; // Set to false to disable pay to relay
+// Tollbooth DPYC: pay-to-relay is OFF. The runtime switch is PAY_TO_RELAY_ENABLED in wrangler.toml [vars]
+// (see src/tollbooth.ts resolveRuntimeFlags); this constant is only the compile-time default.
+export const relayNpub = "npub1d999638gqpn8c594teklxtxva0uvxdng80q3ycyqvldjdl457c7qcrq64z"; // lonnie-patron@tollbooth-dpyc.org
+export const PAY_TO_RELAY_ENABLED = false; // Default off; override with [vars] PAY_TO_RELAY_ENABLED
 export const RELAY_ACCESS_PRICE_SATS = 212121; // Price in SATS for relay access
 
 // NIP-42 Authentication
-export const AUTH_REQUIRED = true; // Set to false to disable NIP-42 authentication requirement
+// Tollbooth DPYC: AUTH is OFF at launch because tollbooth-dpyc clients have no NIP-42 client yet.
+// The runtime switch is ENABLE_AUTH in wrangler.toml [vars]; flipping it to "true" is the only change needed.
+export const AUTH_REQUIRED = false; // Compile-time default; override with [vars] ENABLE_AUTH
 export const AUTH_TIMEOUT_MS = 600000; // 10 minutes - how long the challenge is valid
 
 // Relay info
 export const relayInfo: RelayInfo = {
-  name: "Nosflare",
-  description: "A serverless Nostr relay through Cloudflare Worker and D1 database",
-  pubkey: "d49a9023a21dba1b3c8306ca369bf3243d8b44b8f0b6d1196607f7b0990fa8df",
-  contact: "lux@fed.wtf",
-  supported_nips: [1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 25, 28, 33, 40, 42, 57],
-  software: "https://github.com/Spl0itable/nosflare",
-  version: "7.9.45",
+  name: "Tollbooth DPYC Relay",
+  description: "First-party Nostr relay for the Tollbooth DPYC fleet: Secure Courier and AgenticPay NIP-17 DMs, fleet coordination, and the eXcalibur archive. Writes are limited to Tollbooth DPYC NIP-05 pubkeys; NIP-59 gift wraps are open to any sender and readable only with a #p filter. Based on Nosflare (MIT).",
+  pubkey: "694a5d44e800667c50b55e6df32cccebf8c336683bc112608067db26feb4f63c", // lonnie-patron@tollbooth-dpyc.org
+  contact: "lonnie-patron@tollbooth-dpyc.org",
+  // 42 and 57 are removed at runtime by buildRelayInfo() when AUTH / pay-to-relay are off.
+  supported_nips: [1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 25, 28, 33, 40, 42, 57, 59],
+  software: "https://github.com/lonniev/tollbooth-relay",
+  version: "7.9.45-tollbooth.1",
   icon: "https://raw.githubusercontent.com/Spl0itable/nosflare/main/images/flare.png",
 
   // Optional fields (uncomment as needed):
@@ -75,8 +80,7 @@ export const relayInfo: RelayInfo = {
 
 // Nostr address NIP-05 verified users (for verified checkmark like username@your-relay.com)
 export const nip05Users: Record<string, string> = {
-  "Luxas": "d49a9023a21dba1b3c8306ca369bf3243d8b44b8f0b6d1196607f7b0990fa8df",
-  // ... more NIP-05 verified users
+  // Tollbooth DPYC NIP-05 names are served from tollbooth-dpyc.org, not from the relay host.
 };
 
 // Anti-spam settings
@@ -99,8 +103,9 @@ export const blockedPubkeys = new Set([
   "53a756bb596055219d93e888f71d936ec6c47d960320476c955efd8941af4362"
 ]);
 
-// Allowed pubkeys
-// Add pubkeys in hex format to allow write access
+// Allowed pubkeys (static, compile-time)
+// Tollbooth DPYC: the real write allowlist is the D1 table allowed_pubkeys, synced every 15 min
+// from tollbooth-dpyc.org/.well-known/nostr.json (src/tollbooth.ts). Pubkeys here are always allowed too.
 export const allowedPubkeys = new Set<string>([
   // ... pubkeys that are explicitly allowed
 ]);

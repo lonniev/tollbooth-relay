@@ -2,11 +2,11 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { Env, NostrEvent, NostrFilter, QueryResult, NostrMessage, Nip05Response } from './types';
 import * as config from './config';
 import { RelayWebSocket } from './durable-object';
+import { canDeleteEvent, ensureAllowlistTable, parsePubkeyList, resolveRuntimeFlags, syncAllowlist, buildRelayInfo } from './tollbooth';
 
 // Import config values
 const {
   relayInfo,
-  PAY_TO_RELAY_ENABLED,
   RELAY_ACCESS_PRICE_SATS,
   relayNpub,
   nip05Users,
@@ -41,6 +41,13 @@ async function initializeDatabase(db: D1Database): Promise<void> {
       )
     `).run();
   } catch (_) {}
+
+  // Tollbooth DPYC: D1 write allowlist (also created by migrations/0001_allowed_pubkeys.sql)
+  try {
+    await ensureAllowlistTable(dropSession as any);
+  } catch (e) {
+    console.error('allowed_pubkeys init error:', e);
+  }
 
   const cleanupDone = await dropSession.prepare(
     "SELECT value FROM system_config WHERE key = 'cleanup_v1' LIMIT 1"
@@ -367,7 +374,7 @@ function shouldCheckForDuplicates(kind: number): boolean {
 
 // Payment handling
 async function hasPaidForRelay(pubkey: string, env: Env): Promise<boolean | null> {
-  if (!PAY_TO_RELAY_ENABLED) return true;
+  if (!resolveRuntimeFlags(env).payToRelay) return true;
 
   try {
     const session = env.RELAY_DATABASE.withSession('first-unconstrained');
@@ -862,12 +869,15 @@ async function processDeletionEvent(event: NostrEvent, env: Env): Promise<{ succ
     try {
       const ownerPlaceholders = deletedEventIds.map(() => '?').join(',');
       const ownerResult = await session.prepare(
-        `SELECT id, pubkey FROM events WHERE id IN (${ownerPlaceholders})`
+        `SELECT id, pubkey, kind, tags FROM events WHERE id IN (${ownerPlaceholders})`
       ).bind(...deletedEventIds).all();
 
       const eventOwners = new Map<string, string>();
       for (const row of ownerResult.results) {
-        eventOwners.set(row.id as string, row.pubkey as string);
+        // Tollbooth DPYC (NIP-59): the p-tagged recipient of a gift wrap may delete it, so
+        // treat the deleter as the owner when canDeleteEvent() says so.
+        const target = { pubkey: row.pubkey as string, kind: Number(row.kind), tags: row.tags as string };
+        eventOwners.set(row.id as string, canDeleteEvent(target, event.pubkey) ? event.pubkey : (row.pubkey as string));
       }
 
       for (const eventId of deletedEventIds) {
@@ -1732,8 +1742,10 @@ async function queryEvents(filters: NostrFilter[], bookmark: string, env: Env): 
   }
 }
 
-function handleRelayInfoRequest(request: Request): Response {
-  const responseInfo = { ...relayInfo };
+function handleRelayInfoRequest(request: Request, env: Env): Response {
+  const PAY_TO_RELAY_ENABLED = resolveRuntimeFlags(env).payToRelay;
+  // Tollbooth DPYC: limitation + supported_nips reflect the live [vars] flags
+  const responseInfo = buildRelayInfo(relayInfo, resolveRuntimeFlags(env));
 
   if (PAY_TO_RELAY_ENABLED) {
     const url = new URL(request.url);
@@ -1754,7 +1766,8 @@ function handleRelayInfoRequest(request: Request): Response {
   });
 }
 
-function serveLandingPage(): Response {
+function serveLandingPage(env: Env): Response {
+  const PAY_TO_RELAY_ENABLED = resolveRuntimeFlags(env).payToRelay;
   const payToRelaySection = PAY_TO_RELAY_ENABLED ? `
     <div class="pay-section" id="paySection">
       <p style="margin-bottom: 1rem;">Pay to access this relay:</p>
@@ -2470,10 +2483,45 @@ export {
 };
 
 // Main worker export with Durable Object
+// Tollbooth DPYC: refresh the D1 write allowlist from nostr.json (never wipes on failure)
+async function runAllowlistSync(env: Env): Promise<Awaited<ReturnType<typeof syncAllowlist>>> {
+  const result = await syncAllowlist(env.RELAY_DATABASE as any, {
+    sourceUrl: env.NIP05_SOURCE_URL,
+    extraPubkeys: parsePubkeyList(env.EXTRA_ALLOWED_PUBKEYS),
+  });
+  if (result.ok) {
+    console.log(`Allowlist sync ok: ${result.synced} nip05, ${result.extra} env, ${result.removed} removed`);
+  } else {
+    console.error(`Allowlist sync failed, keeping existing rows: ${result.error}`);
+  }
+  return result;
+}
+
+// Tollbooth DPYC: POST /admin/sync-allowlist with "Authorization: Bearer <ADMIN_TOKEN>"
+async function handleAdminSync(request: Request, env: Env): Promise<Response> {
+  const token = env.ADMIN_TOKEN;
+  const auth = request.headers.get('Authorization') || '';
+  if (!token || request.method !== 'POST' || auth !== `Bearer ${token}`) {
+    return new Response('Not found', { status: 404 });
+  }
+  const result = await runAllowlistSync(env);
+  return new Response(JSON.stringify(result), {
+    status: result.ok ? 200 : 502,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+export const ALLOWLIST_CRON = '*/15 * * * *';
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(request.url);
+      const PAY_TO_RELAY_ENABLED = resolveRuntimeFlags(env).payToRelay;
+
+      if (url.pathname === '/admin/sync-allowlist') {
+        return await handleAdminSync(request, env);
+      }
 
       // Payment endpoints
       if (request.method === 'POST' && url.searchParams.has('notify-zap') && PAY_TO_RELAY_ENABLED) {
@@ -2503,14 +2551,14 @@ export default {
 
           return stub.fetch(new Request(newUrl, request));
         } else if (request.headers.get("Accept") === "application/nostr+json") {
-          return handleRelayInfoRequest(request);
+          return handleRelayInfoRequest(request, env);
         } else {
           // Initialize database in background
           ctx.waitUntil(
             initializeDatabase(env.RELAY_DATABASE)
               .catch(e => console.error("DB init error:", e))
           );
-          return serveLandingPage();
+          return serveLandingPage(env);
         }
       } else if (url.pathname === "/.well-known/nostr.json") {
         return handleNIP05Request(url);
@@ -2527,6 +2575,14 @@ export default {
 
   // Scheduled handler for 24hr database maintenance (runs daily at 00:00 UTC)
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+    // Tollbooth DPYC: every cron tick refreshes the allowlist; only the daily tick does maintenance
+    try {
+      await runAllowlistSync(env);
+    } catch (error) {
+      console.error('Allowlist sync threw:', error);
+    }
+    if (event.cron === ALLOWLIST_CRON) return;
+
     console.log('Running scheduled 24hr database maintenance...');
 
     try {

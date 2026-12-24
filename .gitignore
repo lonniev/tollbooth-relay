@@ -2,7 +2,7 @@
 node_modules/
 
 # Build output
-package-lock.json
+# (package-lock.json is committed in the Tollbooth fork so CI can use npm ci)
 worker.js.map
 
 # TypeScript
@@ -14,6 +14,7 @@ worker.js.map
 
 # Wrangler
 .wrangler/
+.wrangler-dry-run/
 .dev.vars
 
 # OS files

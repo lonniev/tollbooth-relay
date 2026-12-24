@@ -1,33 +1,60 @@
-# Change name if you feel like it
-name = "nosflare"
+# Tollbooth DPYC Relay — wss://relay.tollbooth-dpyc.org
+# Fork of Nosflare (https://github.com/Spl0itable/nosflare, MIT). See DEPLOY.md before deploying.
+name = "tollbooth-relay"
+account_id = "858dd671dd36a5d62ddb03c1f305c64c"
 compatibility_date = "2025-01-04"
 main = "worker.js"
 
-# Durable Objects binding
+# Custom domain. Needs the tollbooth-dpyc.org zone ACTIVE in the account above
+# (after the Gandi nameserver switch). To preview on *.workers.dev before then,
+# comment out this block.
+routes = [
+  { pattern = "relay.tollbooth-dpyc.org", custom_domain = true }
+]
+workers_dev = true
+
+# Durable Objects: 9 regional RelayWebSocket instances using the WebSocket Hibernation API
+# (state.acceptWebSocket), so idle connections bill no duration.
 [[durable_objects.bindings]]
 name = "RELAY_WEBSOCKET"
 class_name = "RelayWebSocket"
 
-# D1 Database binding
-# Important! Change name and id settings to your own
-[[d1_databases]]
-binding = "RELAY_DATABASE"
-database_name = "nostr-relay"
-database_id = "ba4f97db-cc23-4ea0-b7da-cf8ddc3d84ef"
-
-# Cron trigger for 24hr database maintenance
-[triggers]
-crons = ["0 0 * * *"]
-
-# CPU limits (lower to 10 if not on paid Workers plan)
-[limits]
-cpu_ms = 300000
-
-# Enable logs (off by default, but can enable)
-[observability.logs]
-enabled = false
-
-# Durable Object migration with SQLite storage backend
 [[migrations]]
 tag = "v4"
 new_sqlite_classes = ["RelayWebSocket"]
+
+# D1 (SQLite) for events + the allowed_pubkeys write allowlist.
+# Create it with: npx wrangler d1 create tollbooth-relay   (then paste the id below)
+[[d1_databases]]
+binding = "RELAY_DATABASE"
+database_name = "tollbooth-relay"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Cron triggers:
+#   */15 * * * *  refresh allowed_pubkeys from tollbooth-dpyc.org/.well-known/nostr.json
+#   0 0 * * *     upstream daily maintenance (pruning, PRAGMA optimize, ANALYZE) + refresh
+[triggers]
+crons = ["*/15 * * * *", "0 0 * * *"]
+
+# Workers Paid ($5/mo) is required for this CPU limit (Free is capped at 10 ms).
+[limits]
+cpu_ms = 300000
+
+[observability.logs]
+enabled = false
+
+# Runtime flags (strings). No secrets here: ADMIN_TOKEN is set with `wrangler secret put ADMIN_TOKEN`.
+[vars]
+# NIP-42 AUTH. Off at launch: tollbooth-dpyc clients have no AUTH client yet.
+# Set to "true" once they do; the upstream AUTH implementation is intact.
+ENABLE_AUTH = "false"
+# Upstream pay-to-relay (zap for admission). Off for Tollbooth DPYC.
+PAY_TO_RELAY_ENABLED = "false"
+# Only pubkeys in D1 allowed_pubkeys may write (kind 1059 gift wraps and kind 5 deletions are open).
+WRITE_ALLOWLIST_ENABLED = "true"
+NIP05_SOURCE_URL = "https://tollbooth-dpyc.org/.well-known/nostr.json"
+# Extra hex pubkeys allowed to write (comma separated), e.g. operators not yet in nostr.json.
+EXTRA_ALLOWED_PUBKEYS = ""
+# Open-kind (1059 / 5 from non-allowlisted keys) writes per client IP per minute, per regional DO.
+GIFT_WRAP_IP_LIMIT_PER_MIN = "30"
