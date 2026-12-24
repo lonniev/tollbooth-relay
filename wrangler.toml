@@ -28,7 +28,7 @@ new_sqlite_classes = ["RelayWebSocket"]
 [[d1_databases]]
 binding = "RELAY_DATABASE"
 database_name = "tollbooth-relay"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "35824d81-eff7-42af-89b8-a93587a11fa8"
 migrations_dir = "migrations"
 
 # Cron triggers:
