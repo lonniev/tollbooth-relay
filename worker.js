@@ -3325,21 +3325,9 @@ async function verifyNip98(request, bodyBytes, nowSeconds = Math.floor(Date.now(
   return { ok: true, event };
 }
 __name(verifyNip98, "verifyNip98");
-function isPatronOrAgentName(name) {
-  if (!name)
-    return false;
-  const n = name.trim().toLowerCase();
-  return n.endsWith("-patron") || n.endsWith("-agent");
-}
-__name(isPatronOrAgentName, "isPatronOrAgentName");
 async function authorizeNip86Caller(db, pubkey) {
   const rows = await db.prepare(`SELECT pubkey, name, source FROM allowed_pubkeys WHERE pubkey = ? AND source = 'nip05'`).bind(pubkey).all();
-  const row = rows.results[0];
-  if (!row)
-    return null;
-  if (isPatronOrAgentName(row.name))
-    return null;
-  return row;
+  return rows.results[0] ?? null;
 }
 __name(authorizeNip86Caller, "authorizeNip86Caller");
 async function getRow(db, pubkey) {
@@ -3422,7 +3410,7 @@ async function handleNip86(request, db, opts = {}) {
   await ensureAllowlistTable(db);
   const caller = await authorizeNip86Caller(db, auth.event.pubkey);
   if (!caller) {
-    return rpcResponse({ error: "forbidden: only Tollbooth MCP service keys may manage this relay" }, 403);
+    return rpcResponse({ error: "forbidden: only pubkeys listed in nostr.json (source=nip05) may manage this relay" }, 403);
   }
   let rpc;
   try {

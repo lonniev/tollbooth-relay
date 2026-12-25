@@ -2535,7 +2535,7 @@ export default {
 
       // Main endpoints
       if (url.pathname === "/") {
-        // Tollbooth DPYC: NIP-86 relay management (NIP-98 signed by MCP service keys)
+        // Tollbooth DPYC: NIP-86 relay management (NIP-98 signed by nostr.json pubkeys)
         if (request.method === 'OPTIONS' && request.headers.has('Access-Control-Request-Method')) {
           return nip86Preflight();
         }

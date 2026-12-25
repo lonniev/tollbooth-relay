@@ -6,9 +6,10 @@
 //   * Zero new secrets: callers sign a NIP-98 event with their existing Nostr service key.
 //   * Zero new tables: vouched pubkeys live in the existing D1 allowed_pubkeys table with
 //     source = 'nip86'. The 15-minute nostr.json sync only prunes source = 'nip05' rows.
-//   * Who may call: only source = 'nip05' rows whose NIP-05 name does NOT end in
-//     '-patron' or '-agent' (i.e. the MCP service entries). Patrons, agents, and vouched
-//     (source = 'nip86') pubkeys can write to the relay but can never call NIP-86.
+//   * Who may call: any pubkey present in allowed_pubkeys with source = 'nip05' (i.e. listed
+//     in tollbooth-dpyc.org/.well-known/nostr.json). The NIP-05 name is never inspected.
+//     Pubkeys with source = 'nip86', 'manual', or 'env', and unlisted pubkeys, are refused,
+//     so a vouched pubkey can write to the relay but can never vouch for others.
 //
 // Endpoint: POST / with Accept: application/nostr+json+rpc, body {"method": ..., "params": [...]}.
 
@@ -173,7 +174,7 @@ export async function verifyNip98(
 }
 
 // ---------------------------------------------------------------------------
-// Authorization: MCP service entries from nostr.json only
+// Authorization: any nostr.json (source = 'nip05') pubkey; names are never inspected
 // ---------------------------------------------------------------------------
 
 export interface CallerRow {
@@ -182,22 +183,12 @@ export interface CallerRow {
   source: string;
 }
 
-/** A nostr.json name that belongs to a patron or a patron's agent, never a service. */
-export function isPatronOrAgentName(name: string | null | undefined): boolean {
-  if (!name) return false;
-  const n = name.trim().toLowerCase();
-  return n.endsWith('-patron') || n.endsWith('-agent');
-}
-
 export async function authorizeNip86Caller(db: D1Like, pubkey: string): Promise<CallerRow | null> {
   const rows = await db
     .prepare(`SELECT pubkey, name, source FROM allowed_pubkeys WHERE pubkey = ? AND source = 'nip05'`)
     .bind(pubkey)
     .all<CallerRow>();
-  const row = rows.results[0];
-  if (!row) return null;
-  if (isPatronOrAgentName(row.name)) return null;
-  return row;
+  return rows.results[0] ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -304,7 +295,7 @@ export async function handleNip86(request: Request, db: D1Like, opts: Nip86Optio
   await ensureAllowlistTable(db);
   const caller = await authorizeNip86Caller(db, auth.event.pubkey);
   if (!caller) {
-    return rpcResponse({ error: 'forbidden: only Tollbooth MCP service keys may manage this relay' }, 403);
+    return rpcResponse({ error: 'forbidden: only pubkeys listed in nostr.json (source=nip05) may manage this relay' }, 403);
   }
 
   let rpc: any;

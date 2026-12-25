@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { schnorr } from '@noble/curves/secp256k1.js';
 import { createHash } from 'node:crypto';
 import { syncAllowlist, loadAllowedPubkeys } from '../src/tollbooth';
-import { verifyNip98, normalizeAuthUrl, isPatronOrAgentName } from '../src/nip86';
+import { verifyNip98, normalizeAuthUrl } from '../src/nip86';
 import { makeD1, keypair, nostrJson, fakeNamespace, installCacheStub } from './helpers';
 
 const RELAY = 'https://relay.tollbooth-dpyc.org/';
@@ -99,13 +99,7 @@ describe('NIP-98 verification', () => {
 });
 
 describe('NIP-86 authorization', () => {
-  it('classifies patron/agent names case-insensitively', () => {
-    expect(isPatronOrAgentName('lonnie-patron')).toBe(true);
-    expect(isPatronOrAgentName('Mary-Agent')).toBe(true);
-    expect(isPatronOrAgentName('excalibur')).toBe(false);
-  });
-
-  it('lets an MCP service key call supportedmethods', async () => {
+  it('lets a source=nip05 key call supportedmethods', async () => {
     const { call } = await setup();
     const r = await call(service, { method: 'supportedmethods', params: [] });
     expect(r.status).toBe(200);
@@ -114,13 +108,25 @@ describe('NIP-86 authorization', () => {
   });
 
   it.each([
-    ['*-patron', () => patron],
-    ['*-agent', () => agent],
-    ['unknown key', () => outsider],
-  ])('rejects %s with 403', async (_l, kp) => {
+    ['a service-style name', () => service],
+    ['a -patron name', () => patron],
+    ['a -agent name', () => agent],
+  ])('authorizes any source=nip05 entry regardless of name: %s', async (_l, kp) => {
     const { call } = await setup();
     const r = await call(kp(), { method: 'supportedmethods', params: [] });
-    expect(r.status).toBe(403);
+    expect(r.status).toBe(200);
+    expect(r.body.result).toContain('allowpubkey');
+  });
+
+  it('authorizes a source=nip05 entry with no name at all', async () => {
+    const { call, db } = await setup();
+    db.raw.prepare("UPDATE allowed_pubkeys SET name = NULL WHERE pubkey = ?").run(patron.pk);
+    expect((await call(patron, { method: 'supportedmethods', params: [] })).status).toBe(200);
+  });
+
+  it('rejects an unknown key with 403', async () => {
+    const { call } = await setup();
+    expect((await call(outsider, { method: 'supportedmethods', params: [] })).status).toBe(403);
   });
 
   it('rejects a vouched (source=nip86) pubkey with 403', async () => {
@@ -131,9 +137,9 @@ describe('NIP-86 authorization', () => {
     expect((await call(mary, { method: 'allowpubkey', params: [outsider.pk] })).status).toBe(403);
   });
 
-  it('rejects an env/manual row (not source=nip05)', async () => {
+  it.each(['manual', 'env'])('rejects a %s row (not source=nip05) with 403', async (source) => {
     const { call, db } = await setup();
-    db.raw.prepare("INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at) VALUES (?, 'excalibur', 'manual', 0)").run(trader.pk);
+    db.raw.prepare("INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at) VALUES (?, 'excalibur', ?, 0)").run(trader.pk, source);
     expect((await call(trader, { method: 'supportedmethods', params: [] })).status).toBe(403);
   });
 
