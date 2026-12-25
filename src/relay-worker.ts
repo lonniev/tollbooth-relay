@@ -4,6 +4,7 @@ import * as config from './config';
 import { RelayWebSocket } from './durable-object';
 import { canDeleteEvent, ensureAllowlistTable, parsePubkeyList, resolveRuntimeFlags, syncAllowlist, buildRelayInfo } from './tollbooth';
 import { handleNip86, isNip86Request, nip86Preflight } from './nip86';
+import { handleApexRequest, handleNip05Request as handleTollboothNip05, isApexHost, isNip05Path, nip05Domain } from './nip05';
 
 // Import config values
 const {
@@ -2520,6 +2521,15 @@ export default {
       const url = new URL(request.url);
       const PAY_TO_RELAY_ENABLED = resolveRuntimeFlags(env).payToRelay;
 
+      // Tollbooth DPYC: tollbooth-dpyc.org (apex) is only the NIP-05 identity host, served from D1.
+      if (isApexHost(url, env)) {
+        return await handleApexRequest(request, env.RELAY_DATABASE as any, env);
+      }
+      // ...and every host serves the same live NIP-05 document.
+      if (isNip05Path(url)) {
+        return await handleTollboothNip05(request, env.RELAY_DATABASE as any, env);
+      }
+
       if (url.pathname === '/admin/sync-allowlist') {
         return await handleAdminSync(request, env);
       }
@@ -2540,7 +2550,7 @@ export default {
           return nip86Preflight();
         }
         if (request.method === 'POST' && isNip86Request(request)) {
-          return await handleNip86(request, env.RELAY_DATABASE as any);
+          return await handleNip86(request, env.RELAY_DATABASE as any, { nip05Domain: nip05Domain(env) });
         }
         if (request.headers.get("Upgrade") === "websocket") {
           // Get Cloudflare location info
@@ -2568,8 +2578,6 @@ export default {
           );
           return serveLandingPage(env);
         }
-      } else if (url.pathname === "/.well-known/nostr.json") {
-        return handleNIP05Request(url);
       } else if (url.pathname === "/favicon.ico") {
         return await serveFavicon();
       } else {

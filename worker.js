@@ -2903,7 +2903,6 @@ var schnorr = /* @__PURE__ */ (() => {
 // src/tollbooth.ts
 var GIFT_WRAP_KIND = 1059;
 var DELETION_KIND = 5;
-var DEFAULT_NIP05_SOURCE_URL = "https://tollbooth-dpyc.org/.well-known/nostr.json";
 function parseFlag(value, fallback) {
   if (value === void 0 || value === null)
     return fallback;
@@ -2968,18 +2967,37 @@ var ALLOWLIST_SCHEMA = [
     pubkey TEXT PRIMARY KEY,
     name TEXT,
     source TEXT NOT NULL DEFAULT 'manual',
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    nip05_name TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_allowed_pubkeys_source ON allowed_pubkeys(source)`
 ];
+var NIP05_NAME_INDEX = `CREATE UNIQUE INDEX IF NOT EXISTS idx_allowed_pubkeys_nip05_name ON allowed_pubkeys(nip05_name) WHERE nip05_name IS NOT NULL`;
+var NIP05_NAME_BACKFILL = `UPDATE allowed_pubkeys SET nip05_name = LOWER(name)
+   WHERE source = 'nip05' AND name IS NOT NULL AND nip05_name IS NULL`;
+var ensuredDbs = /* @__PURE__ */ new WeakSet();
 async function ensureAllowlistTable(db) {
+  if (ensuredDbs.has(db))
+    return;
   for (const sql of ALLOWLIST_SCHEMA) {
     await db.prepare(sql).run();
   }
+  const cols = await db.prepare("PRAGMA table_info(allowed_pubkeys)").all();
+  if (!cols.results.some((c) => c.name === "nip05_name")) {
+    try {
+      await db.prepare("ALTER TABLE allowed_pubkeys ADD COLUMN nip05_name TEXT").run();
+    } catch (e) {
+      if (!/duplicate column/i.test(String(e?.message || e)))
+        throw e;
+    }
+    await db.prepare(NIP05_NAME_BACKFILL).run();
+  }
+  await db.prepare(NIP05_NAME_INDEX).run();
+  ensuredDbs.add(db);
 }
 __name(ensureAllowlistTable, "ensureAllowlistTable");
 async function syncAllowlist(db, opts = {}) {
-  const sourceUrl = opts.sourceUrl || DEFAULT_NIP05_SOURCE_URL;
+  const sourceUrl = (opts.sourceUrl || "").trim();
   const doFetch = opts.fetchImpl || fetch;
   const now = Math.floor((opts.now ? opts.now() : Date.now()) / 1e3);
   const extra = opts.extraPubkeys || [];
@@ -2991,6 +3009,9 @@ async function syncAllowlist(db, opts = {}) {
          ON CONFLICT(pubkey) DO UPDATE SET updated_at = excluded.updated_at`
       ).bind(pk, now)
     ));
+  }
+  if (!sourceUrl) {
+    return { ok: true, synced: 0, extra: extra.length, removed: 0, skipped: true };
   }
   let names;
   try {
@@ -3015,15 +3036,21 @@ async function syncAllowlist(db, opts = {}) {
   } catch (err) {
     return { ok: false, synced: 0, extra: extra.length, removed: 0, error: String(err?.message || err) };
   }
-  const upserts = [...names.entries()].map(
-    ([name, pk]) => db.prepare(
-      `INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at) VALUES (?, ?, 'nip05', ?)
-       ON CONFLICT(pubkey) DO UPDATE SET
-         name = excluded.name,
-         source = CASE WHEN allowed_pubkeys.source = 'manual' THEN 'manual' ELSE 'nip05' END,
-         updated_at = excluded.updated_at`
-    ).bind(pk, name, now)
-  );
+  const upserts = [...names.entries()].flatMap(([name, pk]) => {
+    const handle = name.toLowerCase();
+    const nip05Name = /^[a-z0-9._-]{1,64}$/.test(handle) ? handle : null;
+    return [
+      db.prepare(`UPDATE allowed_pubkeys SET nip05_name = NULL WHERE nip05_name = ? AND pubkey <> ?`).bind(nip05Name, pk),
+      db.prepare(
+        `INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at, nip05_name) VALUES (?, ?, 'nip05', ?, ?)
+         ON CONFLICT(pubkey) DO UPDATE SET
+           name = excluded.name,
+           source = CASE WHEN allowed_pubkeys.source = 'manual' THEN 'manual' ELSE 'nip05' END,
+           nip05_name = excluded.nip05_name,
+           updated_at = excluded.updated_at`
+      ).bind(pk, name, now, nip05Name)
+    ];
+  });
   for (let i = 0; i < upserts.length; i += 50) {
     await db.batch(upserts.slice(i, i + 50));
   }
@@ -3195,12 +3222,156 @@ async function isPubkeyInAllowlistTable(db, pubkey) {
 }
 __name(isPubkeyInAllowlistTable, "isPubkeyInAllowlistTable");
 
+// src/nip05.ts
+var NIP05_PATH = "/.well-known/nostr.json";
+var DEFAULT_NIP05_DOMAIN = "tollbooth-dpyc.org";
+var DEFAULT_APEX_REDIRECT = "https://tollbooth-dpyc.com";
+var DEFAULT_NIP05_RELAYS = [
+  "wss://relay.tollbooth-dpyc.org",
+  "wss://relay.primal.net",
+  "wss://offchain.pub",
+  "wss://nostr.mom",
+  "wss://nostr.oxtr.dev",
+  "wss://nos.lol",
+  "wss://relay.damus.io",
+  "wss://relay.snort.social"
+];
+var NIP05_CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS"
+};
+var NIP05_HEADERS = {
+  "Content-Type": "application/json; charset=utf-8",
+  "Cache-Control": "public, max-age=60",
+  ...NIP05_CORS_HEADERS
+};
+var LOCAL_PART = /^[a-z0-9._-]+$/;
+var MAX_LOCAL_PART = 64;
+function nip05Domain(env) {
+  const d = (env?.NIP05_DOMAIN || "").trim().toLowerCase();
+  return d || DEFAULT_NIP05_DOMAIN;
+}
+__name(nip05Domain, "nip05Domain");
+function nip05Relays(env) {
+  const raw = (env?.NIP05_RELAYS || "").trim();
+  if (!raw)
+    return [...DEFAULT_NIP05_RELAYS];
+  const out = [];
+  for (const part of raw.split(/[\s,]+/)) {
+    const v = part.trim();
+    if (/^wss?:\/\/\S+$/i.test(v) && !out.includes(v))
+      out.push(v);
+  }
+  return out.length > 0 ? out : [...DEFAULT_NIP05_RELAYS];
+}
+__name(nip05Relays, "nip05Relays");
+function apexHosts(env) {
+  const raw = (env?.NIP05_APEX_HOSTS ?? "").trim();
+  if (!raw)
+    return [nip05Domain(env)];
+  return raw.split(/[\s,]+/).map((h) => h.trim().toLowerCase()).filter(Boolean);
+}
+__name(apexHosts, "apexHosts");
+function isApexHost(url, env) {
+  return apexHosts(env).includes(url.hostname.toLowerCase());
+}
+__name(isApexHost, "isApexHost");
+function normalizeLocalPart(value, domain = DEFAULT_NIP05_DOMAIN) {
+  if (value === null || value === void 0)
+    return { ok: true, local: null };
+  if (typeof value !== "string")
+    return { ok: false, error: "name must be a string or null" };
+  let v = value.trim().toLowerCase();
+  if (!v)
+    return { ok: true, local: null };
+  const at = v.lastIndexOf("@");
+  if (at !== -1) {
+    const d = v.slice(at + 1);
+    if (d !== domain.toLowerCase())
+      return { ok: false, error: `name must be a local-part or end with @${domain}` };
+    v = v.slice(0, at);
+  }
+  if (!v || v.length > MAX_LOCAL_PART || !LOCAL_PART.test(v)) {
+    return { ok: false, error: "name local-part must match ^[a-z0-9._-]+$ (max 64 characters)" };
+  }
+  return { ok: true, local: v };
+}
+__name(normalizeLocalPart, "normalizeLocalPart");
+async function buildNip05Document(db, name, relays) {
+  await ensureAllowlistTable(db);
+  const doc = { names: {}, relays: {} };
+  let rows;
+  if (name !== null && name !== "") {
+    const wanted = String(name).trim().toLowerCase();
+    if (!LOCAL_PART.test(wanted))
+      return doc;
+    rows = (await db.prepare("SELECT nip05_name, pubkey FROM allowed_pubkeys WHERE nip05_name = ? LIMIT 1").bind(wanted).all()).results;
+  } else {
+    rows = (await db.prepare("SELECT nip05_name, pubkey FROM allowed_pubkeys WHERE nip05_name IS NOT NULL ORDER BY nip05_name").all()).results;
+  }
+  for (const r of rows) {
+    doc.names[r.nip05_name] = r.pubkey;
+    doc.relays[r.pubkey] = relays.slice();
+  }
+  return doc;
+}
+__name(buildNip05Document, "buildNip05Document");
+function stripTrailingSlash(pathname) {
+  return pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+}
+__name(stripTrailingSlash, "stripTrailingSlash");
+function isNip05Path(url) {
+  return stripTrailingSlash(url.pathname) === NIP05_PATH;
+}
+__name(isNip05Path, "isNip05Path");
+async function handleNip05Request(request, db, env) {
+  const method = request.method.toUpperCase();
+  if (method === "OPTIONS")
+    return new Response(null, { status: 204, headers: NIP05_CORS_HEADERS });
+  if (method !== "GET" && method !== "HEAD") {
+    return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD, OPTIONS", ...NIP05_CORS_HEADERS } });
+  }
+  const url = new URL(request.url);
+  const name = url.searchParams.has("name") ? url.searchParams.get("name") : null;
+  let doc;
+  try {
+    doc = await buildNip05Document(db, name, nip05Relays(env));
+  } catch (err) {
+    console.error("NIP-05 lookup failed:", err);
+    return new Response(JSON.stringify({ error: "temporarily unavailable" }) + "\n", {
+      status: 503,
+      headers: { ...NIP05_CORS_HEADERS, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Retry-After": "30" }
+    });
+  }
+  const payload = JSON.stringify(doc, null, 2) + "\n";
+  return new Response(method === "HEAD" ? null : payload, { status: 200, headers: NIP05_HEADERS });
+}
+__name(handleNip05Request, "handleNip05Request");
+async function handleApexRequest(request, db, env) {
+  const url = new URL(request.url);
+  const path = stripTrailingSlash(url.pathname);
+  const method = request.method.toUpperCase();
+  if (path === NIP05_PATH)
+    return handleNip05Request(request, db, env);
+  if (path === "/.well-known" || path.startsWith("/.well-known/")) {
+    return new Response("Not Found", { status: 404 });
+  }
+  if (method === "GET" || method === "HEAD") {
+    const target = (env?.NIP05_APEX_REDIRECT || "").trim() || DEFAULT_APEX_REDIRECT;
+    return new Response(null, { status: 301, headers: { Location: target } });
+  }
+  if (method === "OPTIONS")
+    return new Response(null, { status: 204, headers: NIP05_CORS_HEADERS });
+  return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD, OPTIONS" } });
+}
+__name(handleApexRequest, "handleApexRequest");
+
 // src/nip86.ts
 var NIP86_CONTENT_TYPE = "application/nostr+json+rpc";
 var NIP98_KIND = 27235;
 var NIP98_MAX_SKEW_SECONDS = 60;
 var NIP86_MAX_BODY_BYTES = 16 * 1024;
-var NIP86_METHODS = ["supportedmethods", "allowpubkey", "banpubkey", "listallowedpubkeys"];
+var NIP86_METHODS = ["supportedmethods", "allowpubkey", "banpubkey", "listallowedpubkeys", "setnip05"];
 var NIP86_CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept",
@@ -3378,6 +3549,37 @@ async function banPubkey(db, params) {
   return { result: true };
 }
 __name(banPubkey, "banPubkey");
+async function setNip05(db, params, now, domain = DEFAULT_NIP05_DOMAIN) {
+  const target = normalizeStrict(params[0]);
+  if (!target)
+    return { error: "setnip05: params[0] must be a 64-character lowercase hex pubkey" };
+  if (params.length < 2)
+    return { error: 'setnip05: params[1] (name, or "" / null to clear) is required' };
+  const parsed = normalizeLocalPart(params[1], domain);
+  if (!parsed.ok)
+    return { error: "setnip05: " + parsed.error };
+  const existing = await getRow(db, target);
+  if (!existing)
+    return { error: "setnip05: " + target + " is not on the allowlist; call allowpubkey first", status: 404 };
+  if (parsed.local === null) {
+    await db.prepare("UPDATE allowed_pubkeys SET nip05_name = NULL, updated_at = ? WHERE pubkey = ?").bind(now, target).run();
+    return { result: { pubkey: target, name: null, nip05: null } };
+  }
+  const claimed = { error: "setnip05: " + parsed.local + "@" + domain + " is already claimed by another pubkey", status: 409 };
+  const holder = await db.prepare("SELECT pubkey FROM allowed_pubkeys WHERE nip05_name = ? LIMIT 1").bind(parsed.local).all();
+  const owner = holder.results[0]?.pubkey;
+  if (owner && owner !== target)
+    return claimed;
+  try {
+    await db.prepare("UPDATE allowed_pubkeys SET nip05_name = ?, updated_at = ? WHERE pubkey = ?").bind(parsed.local, now, target).run();
+  } catch (e) {
+    if (/unique/i.test(String(e?.message || e)))
+      return claimed;
+    throw e;
+  }
+  return { result: { pubkey: target, name: parsed.local, nip05: parsed.local + "@" + domain } };
+}
+__name(setNip05, "setNip05");
 async function listAllowedPubkeys(db) {
   const rows = await db.prepare("SELECT pubkey, name, source FROM allowed_pubkeys ORDER BY source, name, pubkey").all();
   return { result: rows.results.map((r) => ({ pubkey: r.pubkey, reason: r.name || r.source })) };
@@ -3410,7 +3612,7 @@ async function handleNip86(request, db, opts = {}) {
   await ensureAllowlistTable(db);
   const caller = await authorizeNip86Caller(db, auth.event.pubkey);
   if (!caller) {
-    return rpcResponse({ error: "forbidden: only pubkeys listed in nostr.json (source=nip05) may manage this relay" }, 403);
+    return rpcResponse({ error: "forbidden: only trusted operator pubkeys (source=nip05) may manage this relay" }, 403);
   }
   let rpc;
   try {
@@ -3438,8 +3640,14 @@ async function handleNip86(request, db, opts = {}) {
     case "listallowedpubkeys":
       outcome = await listAllowedPubkeys(db);
       break;
+    case "setnip05":
+      outcome = await setNip05(db, params, now, opts.nip05Domain);
+      break;
     default:
       outcome = { error: `unsupported method: ${rpc.method}` };
+  }
+  if ("error" in outcome) {
+    return rpcResponse({ ...idPart, error: outcome.error }, outcome.status ?? 200);
   }
   return rpcResponse({ ...idPart, ...outcome });
 }
@@ -5223,34 +5431,6 @@ async function serveFavicon() {
   return new Response(null, { status: 404 });
 }
 __name(serveFavicon, "serveFavicon");
-function handleNIP05Request(url) {
-  const name = url.searchParams.get("name");
-  if (!name) {
-    return new Response(JSON.stringify({ error: "Missing 'name' parameter" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" }
-    });
-  }
-  const pubkey = nip05Users2[name.toLowerCase()];
-  if (!pubkey) {
-    return new Response(JSON.stringify({ error: "User not found" }), {
-      status: 404,
-      headers: { "Content-Type": "application/json" }
-    });
-  }
-  const response = {
-    names: { [name]: pubkey },
-    relays: { [pubkey]: [] }
-  };
-  return new Response(JSON.stringify(response), {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*"
-    }
-  });
-}
-__name(handleNIP05Request, "handleNIP05Request");
 async function handleCheckPayment(request, env) {
   const url = new URL(request.url);
   const pubkey = url.searchParams.get("pubkey");
@@ -5722,6 +5902,12 @@ var relay_worker_default = {
     try {
       const url = new URL(request.url);
       const PAY_TO_RELAY_ENABLED2 = resolveRuntimeFlags(env).payToRelay;
+      if (isApexHost(url, env)) {
+        return await handleApexRequest(request, env.RELAY_DATABASE, env);
+      }
+      if (isNip05Path(url)) {
+        return await handleNip05Request(request, env.RELAY_DATABASE, env);
+      }
       if (url.pathname === "/admin/sync-allowlist") {
         return await handleAdminSync(request, env);
       }
@@ -5736,7 +5922,7 @@ var relay_worker_default = {
           return nip86Preflight();
         }
         if (request.method === "POST" && isNip86Request(request)) {
-          return await handleNip86(request, env.RELAY_DATABASE);
+          return await handleNip86(request, env.RELAY_DATABASE, { nip05Domain: nip05Domain(env) });
         }
         if (request.headers.get("Upgrade") === "websocket") {
           const cf = request.cf;
@@ -5756,8 +5942,6 @@ var relay_worker_default = {
           );
           return serveLandingPage(env);
         }
-      } else if (url.pathname === "/.well-known/nostr.json") {
-        return handleNIP05Request(url);
       } else if (url.pathname === "/favicon.ico") {
         return await serveFavicon();
       } else {

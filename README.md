@@ -2,7 +2,9 @@
 
 This is a fork of [Nosflare](https://github.com/Spl0itable/nosflare) by Spl0itable (MIT). It runs as `wss://relay.tollbooth-dpyc.org`, the first-party relay for the Tollbooth DPYC fleet: Secure Courier and AgenticPay Watch/iPad NIP-17 DMs, fleet coordination, and the eXcalibur archive. Upstream history and the MIT `LICENSE` are unchanged. The Tollbooth changes are in `src/tollbooth.ts` plus small hooks marked `Tollbooth DPYC`.
 
-- **D1 write allowlist.** Pubkeys in `allowed_pubkeys` may write. A `*/15` cron fills the table from `https://tollbooth-dpyc.org/.well-known/nostr.json`. A failed fetch never wipes it.
+- **D1 write allowlist.** Pubkeys in `allowed_pubkeys` may write. D1 is the source of truth; nothing is fetched or synced in production (`NIP05_SOURCE_URL` is an optional one-way import and is empty).
+- **Owner of `tollbooth-dpyc.org/.well-known/nostr.json`.** The NIP-05 document is served live from `allowed_pubkeys.nip05_name` on the apex `tollbooth-dpyc.org` (and on `relay.tollbooth-dpyc.org`), with the same contract the retired `tollbooth-dpyc-nip05` Worker had: `?name=` (case-insensitive), a `relays` map (`NIP05_RELAYS`, first-party first), `Access-Control-Allow-Origin: *`, a 60 s public cache, 404 for other `/.well-known/*` and a 301 to `https://tollbooth-dpyc.com` for every other apex path. See `src/nip05.ts`.
+- **NIP-86 management (NIP-98 auth).** Trusted operator keys (`source = 'nip05'`) may call `allowpubkey`, `banpubkey`, `listallowedpubkeys`, `supportedmethods` and the Tollbooth extension `setnip05([pubkey, name])`, which sets, renames or clears (`""`/`null`) a pubkey's `@tollbooth-dpyc.org` name. A name held by another pubkey is refused with 409. No NIP-05 name ever grants or limits relay access.
 - **Open gift wraps.** Any pubkey may write kind `1059` and kind `5`, rate-limited per client IP. A kind-1059 REQ must carry `#p`, and wraps are never sent to subscriptions that don't name the recipient. The p-tagged recipient may delete a wrap (NIP-59).
 - **NIP-42 AUTH off at launch** (`ENABLE_AUTH = "false"`). Turning it on is a one-line change.
 - **Pay-to-relay off** (`PAY_TO_RELAY_ENABLED = "false"`).

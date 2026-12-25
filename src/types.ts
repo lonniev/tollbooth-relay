@@ -61,6 +61,11 @@ export interface Env {
   PAY_TO_RELAY_ENABLED?: string;
   WRITE_ALLOWLIST_ENABLED?: string;
   NIP05_SOURCE_URL?: string;
+  // NIP-05 document (src/nip05.ts)
+  NIP05_DOMAIN?: string;
+  NIP05_RELAYS?: string;
+  NIP05_APEX_HOSTS?: string;
+  NIP05_APEX_REDIRECT?: string;
   EXTRA_ALLOWED_PUBKEYS?: string;
   GIFT_WRAP_IP_LIMIT_PER_MIN?: string;
   // Secret (wrangler secret put ADMIN_TOKEN); enables POST /admin/sync-allowlist

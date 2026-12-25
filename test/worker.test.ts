@@ -1,13 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
 import { syncAllowlist } from '../src/tollbooth';
-import { makeD1, fakeNamespace, installCacheStub, nostrJson } from './helpers';
+import { makeD1, fakeNamespace, installCacheStub, nostrJson, SEED_URL } from './helpers';
 
 const A = 'a'.repeat(64), B = 'b'.repeat(64);
 
 async function makeRelay(vars: Record<string, string> = {}) {
   installCacheStub();
   const db = makeD1();
-  await syncAllowlist(db, { fetchImpl: (async () => nostrJson({ a: A, b: B })) as any });
+  await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: (async () => nostrJson({ a: A, b: B })) as any });
   const env: any = { RELAY_DATABASE: db, RELAY_WEBSOCKET: fakeNamespace(), ...vars };
   return { env, db };
 }
@@ -37,6 +37,7 @@ describe('admin + cron sync', () => {
     const url = 'https://relay.tollbooth-dpyc.org/admin/sync-allowlist';
     expect((await mod.default.fetch(new Request(url, { method: 'POST' }), env, ctx)).status).toBe(404);
     env.ADMIN_TOKEN = 'secret-for-test';
+    env.NIP05_SOURCE_URL = SEED_URL;
     expect((await mod.default.fetch(new Request(url, { method: 'POST', headers: { Authorization: 'Bearer wrong' } }), env, ctx)).status).toBe(404);
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async () => nostrJson({ x: 'e'.repeat(64) })) as any;
@@ -49,8 +50,25 @@ describe('admin + cron sync', () => {
     }
   });
 
+  it('with NIP05_SOURCE_URL empty (production) no cron or admin call fetches anything', async () => {
+    const { env, db } = await makeRelay({ ADMIN_TOKEN: 'secret-for-test' });
+    const mod: any = await vi.importActual('../src/relay-worker');
+    const realFetch = globalThis.fetch;
+    const spy = vi.fn(async () => nostrJson({}));
+    globalThis.fetch = spy as any;
+    try {
+      await mod.default.scheduled({ cron: '0 0 * * *' }, env, { waitUntil: () => {} });
+      const res = await mod.default.fetch(new Request('https://relay.tollbooth-dpyc.org/admin/sync-allowlist', { method: 'POST', headers: { Authorization: 'Bearer secret-for-test' } }), env, { waitUntil: () => {} });
+      expect(await res.json()).toMatchObject({ ok: true, skipped: true });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(spy).not.toHaveBeenCalled();
+    expect(db.raw.prepare('SELECT COUNT(*) AS n FROM allowed_pubkeys').get().n).toBe(2);
+  });
+
   it('the 15-minute cron only syncs (no maintenance), and a failed fetch keeps rows', async () => {
-    const { env, db } = await makeRelay();
+    const { env, db } = await makeRelay({ NIP05_SOURCE_URL: SEED_URL });
     const mod: any = await vi.importActual('../src/relay-worker');
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async () => { throw new Error('offline'); }) as any;
