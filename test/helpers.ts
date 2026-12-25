@@ -70,3 +70,6 @@ export function installCacheStub() {
 export function nostrJson(names: Record<string, string>) {
   return new Response(JSON.stringify({ names }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 }
+
+/** External nostr.json the tests import operator keys from (production leaves NIP05_SOURCE_URL empty). */
+export const SEED_URL = 'https://seed.example/nostr.json';

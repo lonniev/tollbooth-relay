@@ -9,7 +9,13 @@ main = "worker.js"
 # (after the Gandi nameserver switch). To preview on *.workers.dev before then,
 # comment out this block.
 routes = [
-  { pattern = "relay.tollbooth-dpyc.org", custom_domain = true }
+  { pattern = "relay.tollbooth-dpyc.org", custom_domain = true },
+  # NIP-05 cutover (see DEPLOY.md "NIP-05 cutover"): this Worker also serves the apex
+  # tollbooth-dpyc.org (/.well-known/nostr.json from D1; 404 for other /.well-known/*;
+  # 301 to https://tollbooth-dpyc.com for everything else). The apex Custom Domain is
+  # still attached to the retiring tollbooth-dpyc-nip05 Worker; reassign it to this Worker
+  # first, then uncomment so later deploys keep it.
+  # { pattern = "tollbooth-dpyc.org", custom_domain = true },
 ]
 workers_dev = true
 
@@ -32,10 +38,13 @@ database_id = "35824d81-eff7-42af-89b8-a93587a11fa8"
 migrations_dir = "migrations"
 
 # Cron triggers:
-#   */15 * * * *  refresh allowed_pubkeys from tollbooth-dpyc.org/.well-known/nostr.json
-#   0 0 * * *     upstream daily maintenance (pruning, PRAGMA optimize, ANALYZE) + refresh
+#   0 0 * * *     upstream daily maintenance (pruning, PRAGMA optimize, ANALYZE), plus the
+#                 optional NIP05_SOURCE_URL import (skipped while it is empty).
+# The old */15 nostr.json sync is gone: D1 is the source of truth and this Worker serves
+# tollbooth-dpyc.org/.well-known/nostr.json itself. Add "*/15 * * * *" back only if
+# NIP05_SOURCE_URL is pointed at an external document.
 [triggers]
-crons = ["*/15 * * * *", "0 0 * * *"]
+crons = ["0 0 * * *"]
 
 # Workers Paid ($5/mo) is required for this CPU limit (Free is capped at 10 ms).
 [limits]
@@ -53,7 +62,16 @@ ENABLE_AUTH = "false"
 PAY_TO_RELAY_ENABLED = "false"
 # Only pubkeys in D1 allowed_pubkeys may write (kind 1059 gift wraps and kind 5 deletions are open).
 WRITE_ALLOWLIST_ENABLED = "true"
-NIP05_SOURCE_URL = "https://tollbooth-dpyc.org/.well-known/nostr.json"
+# Optional one-way import of operator (source='nip05') pubkeys from an external nostr.json.
+# Empty = disabled. Never point it at tollbooth-dpyc.org: that document is served from this D1.
+NIP05_SOURCE_URL = ""
+# NIP-05 document served at /.well-known/nostr.json (src/nip05.ts).
+NIP05_DOMAIN = "tollbooth-dpyc.org"
+# Relays advertised for every name, in order (dpyc-community relays.json 1.5.0).
+NIP05_RELAYS = "wss://relay.tollbooth-dpyc.org,wss://relay.primal.net,wss://offchain.pub,wss://nostr.mom,wss://nostr.oxtr.dev,wss://nos.lol,wss://relay.damus.io,wss://relay.snort.social"
+# Hosts that act as the identity apex (NIP-05 + 404 /.well-known/* + 301 home). Empty = NIP05_DOMAIN.
+NIP05_APEX_HOSTS = "tollbooth-dpyc.org"
+NIP05_APEX_REDIRECT = "https://tollbooth-dpyc.com"
 # Extra hex pubkeys allowed to write (comma separated), e.g. operators not yet in nostr.json.
 EXTRA_ALLOWED_PUBKEYS = ""
 # Open-kind (1059 / 5 from non-allowlisted keys) writes per client IP per minute, per regional DO.

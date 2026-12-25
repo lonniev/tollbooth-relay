@@ -5,9 +5,12 @@
 //
 //   * Zero new secrets: callers sign a NIP-98 event with their existing Nostr service key.
 //   * Zero new tables: vouched pubkeys live in the existing D1 allowed_pubkeys table with
-//     source = 'nip86'. The 15-minute nostr.json sync only prunes source = 'nip05' rows.
-//   * Who may call: any pubkey present in allowed_pubkeys with source = 'nip05' (i.e. listed
-//     in tollbooth-dpyc.org/.well-known/nostr.json). The NIP-05 name is never inspected.
+//     source = 'nip86'. The optional NIP05_SOURCE_URL import only prunes source = 'nip05' rows.
+//   * Who may call: any pubkey present in allowed_pubkeys with source = 'nip05' (the trusted
+//     operator keys). The NIP-05 name is never inspected.
+//   * Extension method setnip05([pubkey, name]) sets or clears the pubkey's NIP-05 name on
+//     tollbooth-dpyc.org; /.well-known/nostr.json (src/nip05.ts) reflects it immediately.
+//     A name held by a different pubkey is refused (HTTP 409); no name grants relay access.
 //     Pubkeys with source = 'nip86', 'manual', or 'env', and unlisted pubkeys, are refused,
 //     so a vouched pubkey can write to the relay but can never vouch for others.
 //
@@ -15,13 +18,14 @@
 
 import { schnorr } from '@noble/curves/secp256k1.js';
 import { ensureAllowlistTable, type D1Like } from './tollbooth';
+import { DEFAULT_NIP05_DOMAIN, normalizeLocalPart } from './nip05';
 
 export const NIP86_CONTENT_TYPE = 'application/nostr+json+rpc';
 export const NIP98_KIND = 27235;
 export const NIP98_MAX_SKEW_SECONDS = 60;
 const NIP86_MAX_BODY_BYTES = 16 * 1024;
 
-export const NIP86_METHODS = ['supportedmethods', 'allowpubkey', 'banpubkey', 'listallowedpubkeys'] as const;
+export const NIP86_METHODS = ['supportedmethods', 'allowpubkey', 'banpubkey', 'listallowedpubkeys', 'setnip05'] as const;
 
 export const NIP86_CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
@@ -195,7 +199,7 @@ export async function authorizeNip86Caller(db: D1Like, pubkey: string): Promise<
 // Methods
 // ---------------------------------------------------------------------------
 
-type RpcOutcome = { result: unknown } | { error: string };
+type RpcOutcome = { result: unknown } | { error: string; status?: number };
 
 interface AllowedRow {
   pubkey: string;
@@ -253,6 +257,45 @@ export async function banPubkey(db: D1Like, params: unknown[]): Promise<RpcOutco
   return { result: true };
 }
 
+/**
+ * setnip05([pubkey, name]) - Tollbooth extension.
+ *   pubkey: 64-char lowercase hex already in allowed_pubkeys (allowpubkey it first).
+ *   name:   'local' or 'local@<NIP05_DOMAIN>' (lowercased); '' or null clears the name.
+ * Renaming a pubkey frees its old name. A name held by a different pubkey is a 409.
+ */
+export async function setNip05(db: D1Like, params: unknown[], now: number, domain: string = DEFAULT_NIP05_DOMAIN): Promise<RpcOutcome> {
+  const target = normalizeStrict(params[0]);
+  if (!target) return { error: 'setnip05: params[0] must be a 64-character lowercase hex pubkey' };
+  if (params.length < 2) return { error: 'setnip05: params[1] (name, or "" / null to clear) is required' };
+  const parsed = normalizeLocalPart(params[1], domain);
+  if (!parsed.ok) return { error: 'setnip05: ' + parsed.error };
+  const existing = await getRow(db, target);
+  if (!existing) return { error: 'setnip05: ' + target + ' is not on the allowlist; call allowpubkey first', status: 404 };
+
+  if (parsed.local === null) {
+    await db.prepare('UPDATE allowed_pubkeys SET nip05_name = NULL, updated_at = ? WHERE pubkey = ?').bind(now, target).run();
+    return { result: { pubkey: target, name: null, nip05: null } };
+  }
+
+  const claimed = { error: 'setnip05: ' + parsed.local + '@' + domain + ' is already claimed by another pubkey', status: 409 };
+  const holder = await db
+    .prepare('SELECT pubkey FROM allowed_pubkeys WHERE nip05_name = ? LIMIT 1')
+    .bind(parsed.local)
+    .all<{ pubkey: string }>();
+  const owner = holder.results[0]?.pubkey;
+  if (owner && owner !== target) return claimed;
+  try {
+    await db
+      .prepare('UPDATE allowed_pubkeys SET nip05_name = ?, updated_at = ? WHERE pubkey = ?')
+      .bind(parsed.local, now, target)
+      .run();
+  } catch (e: any) {
+    if (/unique/i.test(String(e?.message || e))) return claimed;
+    throw e;
+  }
+  return { result: { pubkey: target, name: parsed.local, nip05: parsed.local + '@' + domain } };
+}
+
 export async function listAllowedPubkeys(db: D1Like): Promise<RpcOutcome> {
   const rows = await db
     .prepare('SELECT pubkey, name, source FROM allowed_pubkeys ORDER BY source, name, pubkey')
@@ -277,6 +320,8 @@ export function nip86Preflight(): Response {
 
 export interface Nip86Options {
   now?: () => number;
+  /** NIP-05 domain for setnip05 (NIP05_DOMAIN var); defaults to tollbooth-dpyc.org. */
+  nip05Domain?: string;
 }
 
 export async function handleNip86(request: Request, db: D1Like, opts: Nip86Options = {}): Promise<Response> {
@@ -295,7 +340,7 @@ export async function handleNip86(request: Request, db: D1Like, opts: Nip86Optio
   await ensureAllowlistTable(db);
   const caller = await authorizeNip86Caller(db, auth.event.pubkey);
   if (!caller) {
-    return rpcResponse({ error: 'forbidden: only pubkeys listed in nostr.json (source=nip05) may manage this relay' }, 403);
+    return rpcResponse({ error: 'forbidden: only trusted operator pubkeys (source=nip05) may manage this relay' }, 403);
   }
 
   let rpc: any;
@@ -325,8 +370,14 @@ export async function handleNip86(request: Request, db: D1Like, opts: Nip86Optio
     case 'listallowedpubkeys':
       outcome = await listAllowedPubkeys(db);
       break;
+    case 'setnip05':
+      outcome = await setNip05(db, params, now, opts.nip05Domain);
+      break;
     default:
       outcome = { error: `unsupported method: ${rpc.method}` };
+  }
+  if ('error' in outcome) {
+    return rpcResponse({ ...idPart, error: outcome.error }, outcome.status ?? 200);
   }
   return rpcResponse({ ...idPart, ...outcome });
 }

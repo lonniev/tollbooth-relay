@@ -3,7 +3,7 @@
 // Everything Tollbooth-specific lives here so the diff against upstream
 // Nosflare stays small and reviewable:
 //   * runtime flags from wrangler.toml [vars] (AUTH, pay-to-relay, allowlist)
-//   * the D1-backed write allowlist synced from tollbooth-dpyc.org/.well-known/nostr.json
+//   * the D1-backed write allowlist (also the home of tollbooth-dpyc.org NIP-05 names, see src/nip05.ts)
 //   * the per-IP fixed-window limiter for open kind-1059 / kind-5 writes
 //   * the kind-1059 (NIP-59 gift wrap) read gate
 //   * NIP-11 document shaping
@@ -14,7 +14,9 @@ import type { NostrEvent, NostrFilter, RelayInfo } from './types';
 export const GIFT_WRAP_KIND = 1059;
 export const DELETION_KIND = 5;
 
-export const DEFAULT_NIP05_SOURCE_URL = 'https://tollbooth-dpyc.org/.well-known/nostr.json';
+// NIP05_SOURCE_URL is an optional one-way import. tollbooth-relay itself serves
+// tollbooth-dpyc.org/.well-known/nostr.json from D1, so syncing from that URL would only
+// read our own output back; leave it empty (the default) unless importing from elsewhere.
 
 // ---------------------------------------------------------------------------
 // Runtime flags
@@ -116,20 +118,55 @@ export interface D1StatementLike {
   all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
 }
 
+// allowed_pubkeys columns:
+//   pubkey      64-char lowercase hex, primary key
+//   name        free-text label: the imported nostr.json name for source='nip05' rows, the
+//               vouch reason for source='nip86' rows. Never used for authorization.
+//   source      'nip05' trusted operator (may call NIP-86), 'nip86' vouched writer,
+//               'manual' added by hand, 'env' from EXTRA_ALLOWED_PUBKEYS
+//   nip05_name  lowercase NIP-05 local-part served at /.well-known/nostr.json (unique when set)
 export const ALLOWLIST_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS allowed_pubkeys (
     pubkey TEXT PRIMARY KEY,
     name TEXT,
     source TEXT NOT NULL DEFAULT 'manual',
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    nip05_name TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_allowed_pubkeys_source ON allowed_pubkeys(source)`,
 ];
 
+export const NIP05_NAME_INDEX =
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_allowed_pubkeys_nip05_name ON allowed_pubkeys(nip05_name) WHERE nip05_name IS NOT NULL`;
+
+/** Same backfill as migrations/0002_nip05_name.sql: imported nostr.json names become NIP-05 names. */
+export const NIP05_NAME_BACKFILL =
+  `UPDATE allowed_pubkeys SET nip05_name = LOWER(name)
+   WHERE source = 'nip05' AND name IS NOT NULL AND nip05_name IS NULL`;
+
+const ensuredDbs = new WeakSet<object>();
+
+/**
+ * Create the table, or bring a pre-0002 table forward (add nip05_name, backfill it from
+ * source='nip05' names, add the unique index). Idempotent; runs once per isolate per binding.
+ */
 export async function ensureAllowlistTable(db: D1Like): Promise<void> {
+  if (ensuredDbs.has(db as object)) return;
   for (const sql of ALLOWLIST_SCHEMA) {
     await db.prepare(sql).run();
   }
+  const cols = await db.prepare('PRAGMA table_info(allowed_pubkeys)').all<{ name: string }>();
+  if (!cols.results.some(c => c.name === 'nip05_name')) {
+    try {
+      await db.prepare('ALTER TABLE allowed_pubkeys ADD COLUMN nip05_name TEXT').run();
+    } catch (e: any) {
+      // Another isolate won the race.
+      if (!/duplicate column/i.test(String(e?.message || e))) throw e;
+    }
+    await db.prepare(NIP05_NAME_BACKFILL).run();
+  }
+  await db.prepare(NIP05_NAME_INDEX).run();
+  ensuredDbs.add(db as object);
 }
 
 export interface SyncResult {
@@ -140,6 +177,8 @@ export interface SyncResult {
   extra: number;
   /** Stale nip05-sourced rows removed (only after a successful, non-empty fetch). */
   removed: number;
+  /** True when NIP05_SOURCE_URL is empty: no fetch, only env extras were refreshed. */
+  skipped?: boolean;
   error?: string;
 }
 
@@ -152,7 +191,14 @@ export interface SyncOptions {
 }
 
 /**
- * Refresh allowed_pubkeys from the live nostr.json.
+ * Optional one-way import of operator pubkeys from an external nostr.json.
+ *
+ * With no sourceUrl (the production default) nothing is fetched: env extras are refreshed
+ * and the result is { ok: true, skipped: true }. D1 is the source of truth.
+ *
+ * When a sourceUrl is set, the imported document is authoritative for source='nip05' rows:
+ * each listed pubkey becomes a 'nip05' row whose nip05_name is the imported name (a row
+ * holding that name under a different pubkey loses it), and unlisted 'nip05' rows are pruned.
  *
  * Safety rules:
  *   * Any fetch / HTTP / JSON / shape error, or a document with zero valid names,
@@ -162,7 +208,7 @@ export interface SyncOptions {
  *     NIP-86 (source = 'nip86', see src/nip86.ts) are never pruned by a fetch.
  */
 export async function syncAllowlist(db: D1Like, opts: SyncOptions = {}): Promise<SyncResult> {
-  const sourceUrl = opts.sourceUrl || DEFAULT_NIP05_SOURCE_URL;
+  const sourceUrl = (opts.sourceUrl || '').trim();
   const doFetch = opts.fetchImpl || fetch;
   const now = Math.floor((opts.now ? opts.now() : Date.now()) / 1000);
   const extra = opts.extraPubkeys || [];
@@ -177,6 +223,10 @@ export async function syncAllowlist(db: D1Like, opts: SyncOptions = {}): Promise
          ON CONFLICT(pubkey) DO UPDATE SET updated_at = excluded.updated_at`
       ).bind(pk, now)
     ));
+  }
+
+  if (!sourceUrl) {
+    return { ok: true, synced: 0, extra: extra.length, removed: 0, skipped: true };
   }
 
   let names: Map<string, string>;
@@ -200,15 +250,21 @@ export async function syncAllowlist(db: D1Like, opts: SyncOptions = {}): Promise
     return { ok: false, synced: 0, extra: extra.length, removed: 0, error: String(err?.message || err) };
   }
 
-  const upserts = [...names.entries()].map(([name, pk]) =>
-    db.prepare(
-      `INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at) VALUES (?, ?, 'nip05', ?)
-       ON CONFLICT(pubkey) DO UPDATE SET
-         name = excluded.name,
-         source = CASE WHEN allowed_pubkeys.source = 'manual' THEN 'manual' ELSE 'nip05' END,
-         updated_at = excluded.updated_at`
-    ).bind(pk, name, now)
-  );
+  const upserts = [...names.entries()].flatMap(([name, pk]) => {
+    const handle = name.toLowerCase();
+    const nip05Name = /^[a-z0-9._-]{1,64}$/.test(handle) ? handle : null;
+    return [
+      db.prepare(`UPDATE allowed_pubkeys SET nip05_name = NULL WHERE nip05_name = ? AND pubkey <> ?`).bind(nip05Name, pk),
+      db.prepare(
+        `INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at, nip05_name) VALUES (?, ?, 'nip05', ?, ?)
+         ON CONFLICT(pubkey) DO UPDATE SET
+           name = excluded.name,
+           source = CASE WHEN allowed_pubkeys.source = 'manual' THEN 'manual' ELSE 'nip05' END,
+           nip05_name = excluded.nip05_name,
+           updated_at = excluded.updated_at`
+      ).bind(pk, name, now, nip05Name),
+    ];
+  });
   for (let i = 0; i < upserts.length; i += 50) {
     await db.batch(upserts.slice(i, i + 50));
   }

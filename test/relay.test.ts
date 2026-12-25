@@ -20,7 +20,7 @@ import * as worker from '../src/relay-worker';
 import { RelayWebSocket } from '../src/durable-object';
 import { RateLimiter } from '../src/types';
 import { syncAllowlist } from '../src/tollbooth';
-import { makeD1, keypair, signEvent, fakeSocket, fakeState, fakeNamespace, installCacheStub, nostrJson } from './helpers';
+import { makeD1, keypair, signEvent, fakeSocket, fakeState, fakeNamespace, installCacheStub, nostrJson, SEED_URL } from './helpers';
 
 const writer = keypair();     // on tollbooth-dpyc.org nostr.json
 const stranger = keypair();   // not on the allowlist
@@ -29,7 +29,7 @@ const recipient = keypair();  // a Secure Courier operator receiving gift wraps
 async function makeRelay(vars: Record<string, string> = {}, state = fakeState()) {
   installCacheStub();
   const db = makeD1();
-  await syncAllowlist(db, { fetchImpl: (async () => nostrJson({ 'lonnie-patron': writer.pk, operator: recipient.pk })) as any });
+  await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: (async () => nostrJson({ 'lonnie-patron': writer.pk, operator: recipient.pk })) as any });
   const env: any = { RELAY_DATABASE: db, RELAY_WEBSOCKET: fakeNamespace(), ...vars };
   const relay: any = new RelayWebSocket(state, env);
   return { relay, env, db };

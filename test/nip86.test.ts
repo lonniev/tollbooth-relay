@@ -3,7 +3,7 @@ import { schnorr } from '@noble/curves/secp256k1.js';
 import { createHash } from 'node:crypto';
 import { syncAllowlist, loadAllowedPubkeys } from '../src/tollbooth';
 import { verifyNip98, normalizeAuthUrl } from '../src/nip86';
-import { makeD1, keypair, nostrJson, fakeNamespace, installCacheStub } from './helpers';
+import { makeD1, keypair, nostrJson, fakeNamespace, installCacheStub, SEED_URL } from './helpers';
 
 const RELAY = 'https://relay.tollbooth-dpyc.org/';
 const sha256hex = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
@@ -39,7 +39,7 @@ const outsider = keypair();
 async function setup() {
   installCacheStub();
   const db = makeD1();
-  await syncAllowlist(db, {
+  await syncAllowlist(db, { sourceUrl: SEED_URL,
     fetchImpl: (async () => nostrJson({ excalibur: service.pk, 'lonnie-patron': patron.pk, 'lonnie-agent': agent.pk })) as any,
   });
   const mod: any = await vi.importActual('../src/relay-worker');
@@ -104,7 +104,7 @@ describe('NIP-86 authorization', () => {
     const r = await call(service, { method: 'supportedmethods', params: [] });
     expect(r.status).toBe(200);
     expect(r.type).toBe('application/nostr+json+rpc');
-    expect(r.body.result).toEqual(['supportedmethods', 'allowpubkey', 'banpubkey', 'listallowedpubkeys']);
+    expect(r.body.result).toEqual(['supportedmethods', 'allowpubkey', 'banpubkey', 'listallowedpubkeys', 'setnip05']);
   });
 
   it.each([
@@ -223,10 +223,10 @@ describe('NIP-86 methods', () => {
 describe('cron sync vs NIP-86 rows', () => {
   it('the nostr.json sync never prunes source=nip86 rows', async () => {
     const db = makeD1();
-    await syncAllowlist(db, { fetchImpl: (async () => nostrJson({ excalibur: service.pk, a: 'a'.repeat(64) })) as any });
+    await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: (async () => nostrJson({ excalibur: service.pk, a: 'a'.repeat(64) })) as any });
     const mary = keypair();
     db.raw.prepare("INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at) VALUES (?, 'excalibur-agent:mary', 'nip86', 1)").run(mary.pk);
-    const r = await syncAllowlist(db, { fetchImpl: (async () => nostrJson({ excalibur: service.pk })) as any });
+    const r = await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: (async () => nostrJson({ excalibur: service.pk })) as any });
     expect(r).toMatchObject({ ok: true, removed: 1 });
     const set = await loadAllowedPubkeys(db);
     expect(set.has(mary.pk)).toBe(true);
@@ -236,9 +236,9 @@ describe('cron sync vs NIP-86 rows', () => {
   it('a vouched pubkey later added to nostr.json is promoted to nip05, not duplicated', async () => {
     const db = makeD1();
     const mary = keypair();
-    await syncAllowlist(db, { fetchImpl: (async () => nostrJson({ excalibur: service.pk })) as any });
+    await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: (async () => nostrJson({ excalibur: service.pk })) as any });
     db.raw.prepare("INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at) VALUES (?, 'vouch', 'nip86', 1)").run(mary.pk);
-    await syncAllowlist(db, { fetchImpl: (async () => nostrJson({ 'mary-agent': mary.pk })) as any });
+    await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: (async () => nostrJson({ 'mary-agent': mary.pk })) as any });
     const row = db.raw.prepare('SELECT source, name FROM allowed_pubkeys WHERE pubkey = ?').get(mary.pk) as any;
     expect(row).toMatchObject({ source: 'nip05', name: 'mary-agent' });
   });

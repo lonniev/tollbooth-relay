@@ -2,10 +2,10 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   syncAllowlist, loadAllowedPubkeys, extractNip05Pubkeys, parsePubkeyList, AllowlistCache,
   resolveRuntimeFlags, parseFlag, FixedWindowLimiter, giftWrapFilterError, giftWrapVisible,
-  canDeleteEvent, buildRelayInfo, isOpenWriteKind, DEFAULT_NIP05_SOURCE_URL,
+  canDeleteEvent, buildRelayInfo, isOpenWriteKind,
 } from '../src/tollbooth';
 import { relayInfo } from '../src/config';
-import { makeD1, nostrJson } from './helpers';
+import { makeD1, nostrJson, SEED_URL } from './helpers';
 
 const A = 'a'.repeat(64), B = 'b'.repeat(64), C = 'c'.repeat(64), D = 'd'.repeat(64);
 
@@ -29,17 +29,17 @@ describe('D1 allowlist sync', () => {
   it('fetches tollbooth-dpyc.org nostr.json by default and upserts every name', async () => {
     const db = makeD1();
     const fetchImpl = vi.fn(async () => nostrJson({ 'lonnie-patron': A, 'prime-curator': B }));
-    const r = await syncAllowlist(db, { fetchImpl: fetchImpl as any });
-    expect(fetchImpl).toHaveBeenCalledWith(DEFAULT_NIP05_SOURCE_URL, expect.anything());
+    const r = await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: fetchImpl as any });
+    expect(fetchImpl).toHaveBeenCalledWith(SEED_URL, expect.anything());
     expect(r).toMatchObject({ ok: true, synced: 2, removed: 0 });
     expect(await loadAllowedPubkeys(db)).toEqual(new Set([A, B]));
   });
 
   it('adds env extras and keeps manual rows', async () => {
     const db = makeD1();
-    await syncAllowlist(db, { fetchImpl: (async () => nostrJson({ a: A })) as any, extraPubkeys: [C] });
+    await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: (async () => nostrJson({ a: A })) as any, extraPubkeys: [C] });
     db.raw.prepare("INSERT INTO allowed_pubkeys (pubkey, source, updated_at) VALUES (?, 'manual', 0)").run(D);
-    const r = await syncAllowlist(db, { fetchImpl: (async () => nostrJson({ b: B })) as any, extraPubkeys: [C] });
+    const r = await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: (async () => nostrJson({ b: B })) as any, extraPubkeys: [C] });
     expect(r).toMatchObject({ ok: true, synced: 1, extra: 1, removed: 1 }); // A dropped out of nostr.json
     expect(await loadAllowedPubkeys(db)).toEqual(new Set([B, C, D]));
   });
@@ -52,8 +52,8 @@ describe('D1 allowlist sync', () => {
     ['zero valid names', async () => nostrJson({ x: 'not-a-key' })],
   ])('never wipes the table on fetch failure: %s', async (_label, failing) => {
     const db = makeD1();
-    await syncAllowlist(db, { fetchImpl: (async () => nostrJson({ a: A, b: B })) as any });
-    const r = await syncAllowlist(db, { fetchImpl: failing as any });
+    await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: (async () => nostrJson({ a: A, b: B })) as any });
+    const r = await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: failing as any });
     expect(r.ok).toBe(false);
     expect(r.error).toBeTruthy();
     expect(await loadAllowedPubkeys(db)).toEqual(new Set([A, B]));
@@ -62,7 +62,7 @@ describe('D1 allowlist sync', () => {
   it('does not follow redirects (manual) when fetching', async () => {
     const db = makeD1();
     const fetchImpl = vi.fn(async (_u: string, init: any) => { expect(init.redirect).toBe('manual'); return new Response(null, { status: 301 }); });
-    const r = await syncAllowlist(db, { fetchImpl: fetchImpl as any });
+    const r = await syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: fetchImpl as any });
     expect(r.ok).toBe(false);
   });
 });
@@ -71,7 +71,7 @@ describe('AllowlistCache', () => {
   it('bootstraps with a sync when the table is empty, then caches', async () => {
     const db = makeD1();
     const loader = vi.fn(async () => { try { return await loadAllowedPubkeys(db); } catch { return new Set<string>(); } });
-    const boot = vi.fn(() => syncAllowlist(db, { fetchImpl: (async () => nostrJson({ a: A })) as any }));
+    const boot = vi.fn(() => syncAllowlist(db, { sourceUrl: SEED_URL, fetchImpl: (async () => nostrJson({ a: A })) as any }));
     const cache = new AllowlistCache(loader, boot);
     expect(await cache.has(A)).toBe(true);
     expect(await cache.has(B)).toBe(false);
