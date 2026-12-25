@@ -158,7 +158,8 @@ export interface SyncOptions {
  *   * Any fetch / HTTP / JSON / shape error, or a document with zero valid names,
  *     leaves every existing row untouched (ok: false).
  *   * Only rows with source = 'nip05' are ever removed, and only after a successful sync.
- *     Rows added by hand (source = 'manual') or from env (source = 'env') are never pruned by a fetch.
+ *     Rows added by hand (source = 'manual'), from env (source = 'env'), or vouched via
+ *     NIP-86 (source = 'nip86', see src/nip86.ts) are never pruned by a fetch.
  */
 export async function syncAllowlist(db: D1Like, opts: SyncOptions = {}): Promise<SyncResult> {
   const sourceUrl = opts.sourceUrl || DEFAULT_NIP05_SOURCE_URL;
@@ -408,4 +409,10 @@ export function buildRelayInfo(base: RelayInfo, flags: RuntimeFlags): RelayInfo 
       restricted_writes: flags.writeAllowlist || flags.payToRelay,
     },
   };
+}
+
+/** Direct D1 lookup of one pubkey (used to re-check a cache miss after a NIP-86 vouch). */
+export async function isPubkeyInAllowlistTable(db: D1Like, pubkey: string): Promise<boolean> {
+  const rows = await db.prepare('SELECT 1 AS ok FROM allowed_pubkeys WHERE pubkey = ? LIMIT 1').bind(pubkey).all();
+  return rows.results.length > 0;
 }
