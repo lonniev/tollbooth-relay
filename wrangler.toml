@@ -10,12 +10,10 @@ main = "worker.js"
 # comment out this block.
 routes = [
   { pattern = "relay.tollbooth-dpyc.org", custom_domain = true },
-  # NIP-05 cutover (see DEPLOY.md "NIP-05 cutover"): this Worker also serves the apex
-  # tollbooth-dpyc.org (/.well-known/nostr.json from D1; 404 for other /.well-known/*;
-  # 301 to https://tollbooth-dpyc.com for everything else). The apex Custom Domain is
-  # still attached to the retiring tollbooth-dpyc-nip05 Worker; reassign it to this Worker
-  # first, then uncomment so later deploys keep it.
-  # { pattern = "tollbooth-dpyc.org", custom_domain = true },
+  # The apex tollbooth-dpyc.org is served by this Worker through a zone route (cut over
+  # from the retired tollbooth-dpyc-nip05 Worker on 2026-12-24): /.well-known/nostr.json
+  # from D1, 404 for other /.well-known/*, 301 to https://tollbooth-dpyc.com otherwise.
+  { pattern = "tollbooth-dpyc.org/*", zone_name = "tollbooth-dpyc.org" },
 ]
 workers_dev = true
 
