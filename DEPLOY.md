@@ -55,11 +55,10 @@ Add, rename or clear a name live with NIP-86 `setnip05` (signed by any `source =
 A new trusted operator (an MCP service key that may call NIP-86) is a row with `source = 'nip05'`:
 `npx wrangler d1 execute tollbooth-relay --remote --command "INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at, nip05_name) VALUES ('<hex>', 'svc', 'nip05', strftime('%s','now'), 'svc')"`
 
-## NIP-05 cutover (from the tollbooth-dpyc-nip05 Worker)
+## NIP-05 on the apex
 
-1. Apply `migrations/0002_nip05_name.sql` (adds `nip05_name`, backfills it from every `source = 'nip05'` name, adds the unique index):
-   `npx wrangler d1 execute tollbooth-relay --remote --file migrations/0002_nip05_name.sql`
-2. `npm run build && npx wrangler deploy`, then compare `https://relay.tollbooth-dpyc.org/.well-known/nostr.json` with `https://tollbooth-dpyc.org/.well-known/nostr.json` (same names and relays).
-3. Move the apex Custom Domain `tollbooth-dpyc.org` from `tollbooth-dpyc-nip05` to `tollbooth-relay` (Workers > Custom Domains, or `PUT /accounts/{id}/workers/domains` with `service = tollbooth-relay`), uncomment the apex route in `wrangler.toml` and redeploy.
-4. Verify `https://tollbooth-dpyc.org/.well-known/nostr.json`, `?name=lonnie-patron`, a 301 from `https://tollbooth-dpyc.org/`, and the relay (NIP-11, NIP-86 401, a WebSocket REQ).
-5. Delete the `tollbooth-dpyc-nip05` Worker.
+Done on 2026-12-24: migration 0002 applied, the zone route `tollbooth-dpyc.org/*` moved from the
+retired `tollbooth-dpyc-nip05` Worker (now deleted) to this Worker, and `wrangler.toml` lists that
+route so later deploys keep it. Check after any deploy:
+`curl -i https://tollbooth-dpyc.org/.well-known/nostr.json?name=lonnie-patron` (200, CORS `*`),
+`curl -I https://tollbooth-dpyc.org/` (301 to https://tollbooth-dpyc.com).
