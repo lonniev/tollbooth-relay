@@ -3,6 +3,7 @@ import { Env, NostrEvent, NostrFilter, QueryResult, NostrMessage, Nip05Response 
 import * as config from './config';
 import { RelayWebSocket } from './durable-object';
 import { canDeleteEvent, ensureAllowlistTable, parsePubkeyList, resolveRuntimeFlags, syncAllowlist, buildRelayInfo } from './tollbooth';
+import { handleNip86, isNip86Request, nip86Preflight } from './nip86';
 
 // Import config values
 const {
@@ -2534,6 +2535,13 @@ export default {
 
       // Main endpoints
       if (url.pathname === "/") {
+        // Tollbooth DPYC: NIP-86 relay management (NIP-98 signed by MCP service keys)
+        if (request.method === 'OPTIONS' && request.headers.has('Access-Control-Request-Method')) {
+          return nip86Preflight();
+        }
+        if (request.method === 'POST' && isNip86Request(request)) {
+          return await handleNip86(request, env.RELAY_DATABASE as any);
+        }
         if (request.headers.get("Upgrade") === "websocket") {
           // Get Cloudflare location info
           const cf = (request as any).cf;

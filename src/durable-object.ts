@@ -19,6 +19,7 @@ import {
   giftWrapVisible,
   isOpenWriteKind,
   loadAllowedPubkeys,
+  isPubkeyInAllowlistTable,
   parsePubkeyList,
   resolveRuntimeFlags,
   syncAllowlist,
@@ -1296,7 +1297,15 @@ export class RelayWebSocket implements DurableObject {
     if (blockedPubkeys.has(pubkey)) return false;
     if (allowedPubkeys.has(pubkey)) return true;
     if (!this.flags.writeAllowlist) return isPubkeyAllowed(pubkey);
-    return await this.allowlist.has(pubkey);
+    if (await this.allowlist.has(pubkey)) return true;
+    // Cache miss: a NIP-86 allowpubkey may have landed in D1 after this DO cached the set,
+    // so confirm against D1 before refusing. A ban still takes effect within the cache TTL.
+    try {
+      return await isPubkeyInAllowlistTable(this.env.RELAY_DATABASE as any, pubkey);
+    } catch (e) {
+      console.error('allowlist direct lookup failed:', e);
+      return false;
+    }
   }
 
   private matchesFilters(event: NostrEvent, filters: NostrFilter[]): boolean {

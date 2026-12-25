@@ -26,7 +26,7 @@ export const relayInfo: RelayInfo = {
   pubkey: "694a5d44e800667c50b55e6df32cccebf8c336683bc112608067db26feb4f63c", // lonnie-patron@tollbooth-dpyc.org
   contact: "lonnie-patron@tollbooth-dpyc.org",
   // 42 and 57 are removed at runtime by buildRelayInfo() when AUTH / pay-to-relay are off.
-  supported_nips: [1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 25, 28, 33, 40, 42, 57, 59],
+  supported_nips: [1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 25, 28, 33, 40, 42, 57, 59, 86],
   software: "https://github.com/lonniev/tollbooth-relay",
   version: "7.9.45-tollbooth.1",
   icon: "https://raw.githubusercontent.com/Spl0itable/nosflare/main/images/flare.png",
