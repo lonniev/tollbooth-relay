@@ -2962,6 +2962,14 @@ function extractNip05Pubkeys(doc) {
   return out;
 }
 __name(extractNip05Pubkeys, "extractNip05Pubkeys");
+function d1Reader(db, bookmark = "first-unconstrained") {
+  return typeof db.withSession === "function" ? db.withSession(bookmark) : db;
+}
+__name(d1Reader, "d1Reader");
+function isMissingTableError(error) {
+  return /no such table/i.test(String(error?.message || error));
+}
+__name(isMissingTableError, "isMissingTableError");
 var ALLOWLIST_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS allowed_pubkeys (
     pubkey TEXT PRIMARY KEY,
@@ -3064,26 +3072,48 @@ async function syncAllowlist(db, opts = {}) {
 }
 __name(syncAllowlist, "syncAllowlist");
 async function loadAllowedPubkeys(db) {
-  const rows = await db.prepare("SELECT pubkey FROM allowed_pubkeys").all();
+  const reader = d1Reader(db);
+  const rows = await reader.prepare("SELECT pubkey FROM allowed_pubkeys").all();
   return new Set(rows.results.map((r) => r.pubkey));
 }
 __name(loadAllowedPubkeys, "loadAllowedPubkeys");
+var ALLOWLIST_NEGATIVE_TTL_MS = 6e4;
 var _AllowlistCache = class _AllowlistCache {
-  constructor(loader, bootstrap, ttlMs = 5 * 60 * 1e3, now = () => Date.now()) {
+  constructor(loader, bootstrap, ttlMs = 5 * 60 * 1e3, now = () => Date.now(), negativeTtlMs = ALLOWLIST_NEGATIVE_TTL_MS) {
     this.loader = loader;
     this.bootstrap = bootstrap;
     this.ttlMs = ttlMs;
     this.now = now;
+    this.negativeTtlMs = negativeTtlMs;
     this.set = null;
     this.loadedAt = 0;
     this.inflight = null;
+    this.negatives = /* @__PURE__ */ new Map();
   }
   async has(pubkey) {
     await this.refreshIfStale();
     return this.set ? this.set.has(pubkey) : false;
   }
+  isNegative(pubkey) {
+    const expires = this.negatives.get(pubkey);
+    if (expires === void 0)
+      return false;
+    if (this.now() >= expires) {
+      this.negatives.delete(pubkey);
+      return false;
+    }
+    return true;
+  }
+  rememberNegative(pubkey) {
+    this.negatives.set(pubkey, this.now() + this.negativeTtlMs);
+  }
+  rememberPositive(pubkey) {
+    this.negatives.delete(pubkey);
+    this.set?.add(pubkey);
+  }
   invalidate() {
     this.loadedAt = 0;
+    this.negatives.clear();
   }
   async refreshIfStale() {
     if (this.set && this.now() - this.loadedAt < this.ttlMs)
@@ -3103,6 +3133,12 @@ var _AllowlistCache = class _AllowlistCache {
           if (next.size > 0 || !this.set)
             this.set = next;
           this.loadedAt = this.now();
+          if (this.set) {
+            for (const pk of this.negatives.keys()) {
+              if (this.set.has(pk))
+                this.negatives.delete(pk);
+            }
+          }
         } catch (e) {
           console.error("allowlist load failed; keeping last good set:", e);
           if (this.set)
@@ -3217,10 +3253,73 @@ function buildRelayInfo(base, flags) {
 }
 __name(buildRelayInfo, "buildRelayInfo");
 async function isPubkeyInAllowlistTable(db, pubkey) {
-  const rows = await db.prepare("SELECT 1 AS ok FROM allowed_pubkeys WHERE pubkey = ? LIMIT 1").bind(pubkey).all();
+  const reader = d1Reader(db);
+  const rows = await reader.prepare("SELECT 1 AS ok FROM allowed_pubkeys WHERE pubkey = ? LIMIT 1").bind(pubkey).all();
   return rows.results.length > 0;
 }
 __name(isPubkeyInAllowlistTable, "isPubkeyInAllowlistTable");
+
+// src/edge-cache.ts
+function defaultCache() {
+  try {
+    return caches?.default ?? null;
+  } catch {
+    return null;
+  }
+}
+__name(defaultCache, "defaultCache");
+function cacheKey(request, extraHeaders) {
+  const headers = new Headers();
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders))
+      headers.set(k, v);
+  }
+  return new Request(request.url, { method: "GET", headers });
+}
+__name(cacheKey, "cacheKey");
+async function matchCached(key) {
+  const cache = defaultCache();
+  if (!cache)
+    return void 0;
+  try {
+    const hit = await cache.match(key);
+    return hit ?? void 0;
+  } catch (error) {
+    console.error("cache match failed:", error);
+    return void 0;
+  }
+}
+__name(matchCached, "matchCached");
+function storeCached(key, response, ctx) {
+  const cache = defaultCache();
+  if (!cache || !response.ok)
+    return;
+  const put = cache.put(key, response.clone()).catch((error) => {
+    console.error("cache put failed:", error);
+  });
+  if (ctx)
+    ctx.waitUntil(put);
+  else
+    ;
+}
+__name(storeCached, "storeCached");
+async function deleteCachedUrls(urls) {
+  const cache = defaultCache();
+  if (!cache || urls.length === 0)
+    return;
+  await Promise.all(urls.map(async (url) => {
+    try {
+      await cache.delete(new Request(url, { method: "GET" }));
+    } catch (error) {
+      console.error("cache delete failed:", error);
+    }
+  }));
+}
+__name(deleteCachedUrls, "deleteCachedUrls");
+function headFromCached(cached) {
+  return new Response(null, { status: cached.status, headers: cached.headers });
+}
+__name(headFromCached, "headFromCached");
 
 // src/nip05.ts
 var NIP05_PATH = "/.well-known/nostr.json";
@@ -3240,9 +3339,10 @@ var NIP05_CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS"
 };
+var NIP05_CACHE_CONTROL = "public, max-age=60, s-maxage=60";
 var NIP05_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
-  "Cache-Control": "public, max-age=60",
+  "Cache-Control": NIP05_CACHE_CONTROL,
   ...NIP05_CORS_HEADERS
 };
 var LOCAL_PART = /^[a-z0-9._-]+$/;
@@ -3297,17 +3397,27 @@ function normalizeLocalPart(value, domain = DEFAULT_NIP05_DOMAIN) {
   return { ok: true, local: v };
 }
 __name(normalizeLocalPart, "normalizeLocalPart");
-async function buildNip05Document(db, name, relays) {
-  await ensureAllowlistTable(db);
-  const doc = { names: {}, relays: {} };
-  let rows;
+async function queryNip05Rows(db, name) {
+  const reader = d1Reader(db);
   if (name !== null && name !== "") {
     const wanted = String(name).trim().toLowerCase();
     if (!LOCAL_PART.test(wanted))
-      return doc;
-    rows = (await db.prepare("SELECT nip05_name, pubkey FROM allowed_pubkeys WHERE nip05_name = ? LIMIT 1").bind(wanted).all()).results;
-  } else {
-    rows = (await db.prepare("SELECT nip05_name, pubkey FROM allowed_pubkeys WHERE nip05_name IS NOT NULL ORDER BY nip05_name").all()).results;
+      return [];
+    return (await reader.prepare("SELECT nip05_name, pubkey FROM allowed_pubkeys WHERE nip05_name = ? LIMIT 1").bind(wanted).all()).results;
+  }
+  return (await reader.prepare("SELECT nip05_name, pubkey FROM allowed_pubkeys WHERE nip05_name IS NOT NULL ORDER BY nip05_name").all()).results;
+}
+__name(queryNip05Rows, "queryNip05Rows");
+async function buildNip05Document(db, name, relays) {
+  const doc = { names: {}, relays: {} };
+  let rows;
+  try {
+    rows = await queryNip05Rows(db, name);
+  } catch (error) {
+    if (!isMissingTableError(error))
+      throw error;
+    await ensureAllowlistTable(db);
+    rows = await queryNip05Rows(db, name);
   }
   for (const r of rows) {
     doc.names[r.nip05_name] = r.pubkey;
@@ -3316,6 +3426,27 @@ async function buildNip05Document(db, name, relays) {
   return doc;
 }
 __name(buildNip05Document, "buildNip05Document");
+function nip05CacheUrls(hosts, names = []) {
+  const urls = /* @__PURE__ */ new Set();
+  for (const host of hosts) {
+    const h = host.trim().toLowerCase();
+    if (!h)
+      continue;
+    urls.add(`https://${h}${NIP05_PATH}`);
+    urls.add(`https://${h}${NIP05_PATH}/`);
+    for (const name of names) {
+      if (!name)
+        continue;
+      urls.add(`https://${h}${NIP05_PATH}?name=${encodeURIComponent(name.toLowerCase())}`);
+    }
+  }
+  return [...urls];
+}
+__name(nip05CacheUrls, "nip05CacheUrls");
+async function invalidateNip05Cache(hosts, names = []) {
+  await deleteCachedUrls(nip05CacheUrls(hosts, names));
+}
+__name(invalidateNip05Cache, "invalidateNip05Cache");
 function stripTrailingSlash(pathname) {
   return pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
 }
@@ -3324,13 +3455,17 @@ function isNip05Path(url) {
   return stripTrailingSlash(url.pathname) === NIP05_PATH;
 }
 __name(isNip05Path, "isNip05Path");
-async function handleNip05Request(request, db, env) {
+async function handleNip05Request(request, db, env, ctx) {
   const method = request.method.toUpperCase();
   if (method === "OPTIONS")
     return new Response(null, { status: 204, headers: NIP05_CORS_HEADERS });
   if (method !== "GET" && method !== "HEAD") {
     return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD, OPTIONS", ...NIP05_CORS_HEADERS } });
   }
+  const key = cacheKey(request);
+  const cached = await matchCached(key);
+  if (cached)
+    return method === "HEAD" ? headFromCached(cached) : cached;
   const url = new URL(request.url);
   const name = url.searchParams.has("name") ? url.searchParams.get("name") : null;
   let doc;
@@ -3344,15 +3479,17 @@ async function handleNip05Request(request, db, env) {
     });
   }
   const payload = JSON.stringify(doc, null, 2) + "\n";
-  return new Response(method === "HEAD" ? null : payload, { status: 200, headers: NIP05_HEADERS });
+  const response = new Response(payload, { status: 200, headers: NIP05_HEADERS });
+  storeCached(key, response, ctx);
+  return method === "HEAD" ? headFromCached(response) : response;
 }
 __name(handleNip05Request, "handleNip05Request");
-async function handleApexRequest(request, db, env) {
+async function handleApexRequest(request, db, env, ctx) {
   const url = new URL(request.url);
   const path = stripTrailingSlash(url.pathname);
   const method = request.method.toUpperCase();
   if (path === NIP05_PATH)
-    return handleNip05Request(request, db, env);
+    return handleNip05Request(request, db, env, ctx);
   if (path === "/.well-known" || path.startsWith("/.well-known/")) {
     return new Response("Not Found", { status: 404 });
   }
@@ -3648,6 +3785,15 @@ async function handleNip86(request, db, opts = {}) {
   }
   if ("error" in outcome) {
     return rpcResponse({ ...idPart, error: outcome.error }, outcome.status ?? 200);
+  }
+  if (opts.onMutation && (rpc.method === "allowpubkey" || rpc.method === "banpubkey" || rpc.method === "setnip05")) {
+    const pubkey = typeof params[0] === "string" ? params[0] : void 0;
+    const resultName = outcome.result && typeof outcome.result === "object" && outcome.result !== null && "name" in outcome.result ? [outcome.result.name] : [];
+    try {
+      await opts.onMutation({ method: rpc.method, pubkey, names: resultName });
+    } catch (error) {
+      console.error("NIP-86 cache invalidation failed:", error);
+    }
   }
   return rpcResponse({ ...idPart, ...outcome });
 }
@@ -4191,16 +4337,12 @@ __name(processEvent, "processEvent");
 async function saveEventToDatabase(event, env) {
   try {
     const cache = caches.default;
-    const cacheKey = new Request(`https://event-cache/${event.id}`);
-    const cached = await cache.match(cacheKey);
+    const cacheKey2 = new Request(`https://event-cache/${event.id}`);
+    const cached = await cache.match(cacheKey2);
     if (cached) {
       return { success: false, message: "duplicate: event already exists" };
     }
     const session = env.RELAY_DATABASE.withSession("first-primary");
-    const existingEvent = await session.prepare("SELECT id FROM events WHERE id = ? LIMIT 1").bind(event.id).first();
-    if (existingEvent) {
-      return { success: false, message: "duplicate: event already exists", bookmark: session.getBookmark() ?? void 0 };
-    }
     const isReplaceable = event.kind === 0 || event.kind === 3 || event.kind >= 1e4 && event.kind < 2e4;
     if (isReplaceable) {
       const existing = await session.prepare(
@@ -4344,7 +4486,7 @@ async function saveEventToDatabase(event, env) {
     for (let i = 0; i < postInsertBatch.length; i += 100) {
       await session.batch(postInsertBatch.slice(i, i + 100));
     }
-    await cache.put(cacheKey, new Response("cached", {
+    await cache.put(cacheKey2, new Response("cached", {
       headers: {
         "Cache-Control": "max-age=3600"
       }
@@ -4827,7 +4969,7 @@ function buildQuery(filter) {
 }
 __name(buildQuery, "buildQuery");
 async function queryDatabaseChunked(filter, bookmark, env) {
-  const session = env.RELAY_DATABASE.withSession(bookmark);
+  const session = env.RELAY_DATABASE.withSession(bookmark || "first-unconstrained");
   const allRows = /* @__PURE__ */ new Map();
   const baseFilter = { ...filter };
   const needsChunking = {
@@ -4933,8 +5075,9 @@ async function queryDatabaseChunked(filter, bookmark, env) {
 __name(queryDatabaseChunked, "queryDatabaseChunked");
 async function queryEvents(filters, bookmark, env) {
   try {
-    console.log(`Processing query with ${filters.length} filters and bookmark: ${bookmark}`);
-    const session = env.RELAY_DATABASE.withSession(bookmark);
+    const sessionBookmark = bookmark || "first-unconstrained";
+    console.log(`Processing query with ${filters.length} filters and bookmark: ${sessionBookmark}`);
+    const session = env.RELAY_DATABASE.withSession(sessionBookmark);
     const eventSet = /* @__PURE__ */ new Map();
     const chunkedFilters = [];
     const batchableFilters = [];
@@ -4972,7 +5115,8 @@ async function queryEvents(filters, bookmark, env) {
       const validFilters = [];
       for (const filter of batchableFilters) {
         const hasTagFilters = Object.keys(filter).some((key) => key.startsWith("#"));
-        if (hasTagFilters) {
+        const boundedLimit = typeof filter.limit === "number" && filter.limit > 0 && filter.limit <= 500;
+        if (hasTagFilters && !boundedLimit) {
           const countQuery = buildCountQuery(filter);
           const countResult = await session.prepare(countQuery.sql).bind(...countQuery.params).first();
           const estimatedRows = countResult?.count || 0;
@@ -5064,11 +5208,41 @@ function handleRelayInfoRequest(request, env) {
       "Content-Type": "application/nostr+json",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Headers": "Content-Type, Accept",
-      "Access-Control-Allow-Methods": "GET"
+      "Access-Control-Allow-Methods": "GET",
+      "Cache-Control": "public, max-age=300, s-maxage=300",
+      "Vary": "Accept"
     }
   });
 }
 __name(handleRelayInfoRequest, "handleRelayInfoRequest");
+async function serveCachedRelayInfo(request, env, ctx) {
+  const key = cacheKey(request, { Accept: "application/nostr+json" });
+  const cached = await matchCached(key);
+  if (cached)
+    return request.method === "HEAD" ? headFromCached(cached) : cached;
+  const response = handleRelayInfoRequest(request, env);
+  storeCached(key, response, ctx);
+  return response;
+}
+__name(serveCachedRelayInfo, "serveCachedRelayInfo");
+async function invalidateAllowlistCaches(env, requestUrl, names = []) {
+  const hosts = /* @__PURE__ */ new Set([
+    requestUrl.hostname.toLowerCase(),
+    nip05Domain(env),
+    "relay.tollbooth-dpyc.org",
+    ...apexHosts(env)
+  ]);
+  await invalidateNip05Cache([...hosts], names);
+  const endpoints = RelayWebSocket.ALLOWED_ENDPOINTS;
+  await Promise.allSettled(endpoints.map(async (doName) => {
+    const id = env.RELAY_WEBSOCKET.idFromName(doName);
+    const stub = env.RELAY_WEBSOCKET.get(id);
+    const url = new URL("https://internal/allowlist-invalidate");
+    url.searchParams.set("doName", doName);
+    await stub.fetch(new Request(url.toString(), { method: "POST" }));
+  }));
+}
+__name(invalidateAllowlistCaches, "invalidateAllowlistCaches");
 function serveLandingPage(env) {
   const PAY_TO_RELAY_ENABLED2 = resolveRuntimeFlags(env).payToRelay;
   const payToRelaySection = PAY_TO_RELAY_ENABLED2 ? `
@@ -5890,6 +6064,9 @@ async function handleAdminSync(request, env) {
     return new Response("Not found", { status: 404 });
   }
   const result = await runAllowlistSync(env);
+  if (result.ok) {
+    await invalidateAllowlistCaches(env, new URL(request.url));
+  }
   return new Response(JSON.stringify(result), {
     status: result.ok ? 200 : 502,
     headers: { "Content-Type": "application/json" }
@@ -5903,10 +6080,10 @@ var relay_worker_default = {
       const url = new URL(request.url);
       const PAY_TO_RELAY_ENABLED2 = resolveRuntimeFlags(env).payToRelay;
       if (isApexHost(url, env)) {
-        return await handleApexRequest(request, env.RELAY_DATABASE, env);
+        return await handleApexRequest(request, env.RELAY_DATABASE, env, ctx);
       }
       if (isNip05Path(url)) {
-        return await handleNip05Request(request, env.RELAY_DATABASE, env);
+        return await handleNip05Request(request, env.RELAY_DATABASE, env, ctx);
       }
       if (url.pathname === "/admin/sync-allowlist") {
         return await handleAdminSync(request, env);
@@ -5922,7 +6099,12 @@ var relay_worker_default = {
           return nip86Preflight();
         }
         if (request.method === "POST" && isNip86Request(request)) {
-          return await handleNip86(request, env.RELAY_DATABASE, { nip05Domain: nip05Domain(env) });
+          return await handleNip86(request, env.RELAY_DATABASE, {
+            nip05Domain: nip05Domain(env),
+            onMutation: async (info) => {
+              await invalidateAllowlistCaches(env, url, info.names ?? []);
+            }
+          });
         }
         if (request.headers.get("Upgrade") === "websocket") {
           const cf = request.cf;
@@ -5935,7 +6117,7 @@ var relay_worker_default = {
           newUrl.searchParams.set("doName", doName);
           return stub.fetch(new Request(newUrl, request));
         } else if (request.headers.get("Accept") === "application/nostr+json") {
-          return handleRelayInfoRequest(request, env);
+          return await serveCachedRelayInfo(request, env, ctx);
         } else {
           ctx.waitUntil(
             initializeDatabase(env.RELAY_DATABASE).catch((e) => console.error("DB init error:", e))
@@ -5955,7 +6137,10 @@ var relay_worker_default = {
   // Scheduled handler for 24hr database maintenance (runs daily at 00:00 UTC)
   async scheduled(event, env, ctx) {
     try {
-      await runAllowlistSync(env);
+      const sync = await runAllowlistSync(env);
+      if (sync.ok) {
+        await invalidateAllowlistCaches(env, new URL("https://relay.tollbooth-dpyc.org/"));
+      }
     } catch (error) {
       console.error("Allowlist sync threw:", error);
     }
@@ -6015,6 +6200,7 @@ var _RelayWebSocket = class _RelayWebSocket {
     this.IDLE_TIMEOUT = 5 * 60 * 1e3;
     // 5 minutes
     this.lastActivityTime = Date.now();
+    this.persistedSubscriptions = /* @__PURE__ */ new Map();
     this.flags = resolveRuntimeFlags(env);
     this.allowlist = new AllowlistCache(
       () => loadAllowedPubkeys(env.RELAY_DATABASE),
@@ -6063,6 +6249,7 @@ var _RelayWebSocket = class _RelayWebSocket {
     this.paymentCache.clear();
     this.processedEvents.clear();
     this.sessions.clear();
+    this.persistedSubscriptions.clear();
     await this.cleanupOrphanedSubscriptions();
     console.log(`Cleanup complete for DO ${this.doName}`);
   }
@@ -6118,6 +6305,52 @@ var _RelayWebSocket = class _RelayWebSocket {
   async deleteSubscriptions(sessionId) {
     const key = `subs:${sessionId}`;
     await this.state.storage.delete(key);
+    this.persistedSubscriptions.delete(sessionId);
+  }
+  subscriptionSnapshot(subscriptions) {
+    return JSON.stringify(Array.from(subscriptions.entries()));
+  }
+  attachSession(ws, session) {
+    const attachment = {
+      sessionId: session.id,
+      bookmark: session.bookmark,
+      host: session.host,
+      doName: this.doName,
+      hasPaid: session.hasPaid,
+      authenticatedPubkeys: Array.from(session.authenticatedPubkeys),
+      challenge: session.challenge,
+      ip: session.ip,
+      subscriptions: Array.from(session.subscriptions.entries())
+    };
+    try {
+      ws.serializeAttachment(attachment);
+    } catch (error) {
+      console.error("Failed to serialize session attachment:", error);
+    }
+  }
+  scheduleBackground(promise) {
+    if (typeof this.state.waitUntil === "function") {
+      this.state.waitUntil(promise);
+    } else {
+    }
+  }
+  persistSubscriptionsIfChanged(session) {
+    const snapshot = this.subscriptionSnapshot(session.subscriptions);
+    if (this.persistedSubscriptions.get(session.id) === snapshot)
+      return;
+    this.persistedSubscriptions.set(session.id, snapshot);
+    this.scheduleBackground(
+      this.saveSubscriptions(session.id, session.subscriptions).catch((error) => {
+        this.persistedSubscriptions.delete(session.id);
+        console.error("Failed to persist subscriptions:", error);
+      })
+    );
+  }
+  restoreSubscriptions(attachment) {
+    if (Array.isArray(attachment.subscriptions)) {
+      return new Map(attachment.subscriptions);
+    }
+    return this.loadSubscriptions(attachment.sessionId);
   }
   // Payment cache methods
   async getCachedPaymentStatus(pubkey) {
@@ -6154,10 +6387,10 @@ var _RelayWebSocket = class _RelayWebSocket {
   }
   // Query cache methods with deduplication and global caching
   async getCachedOrQuery(filters, bookmark) {
-    const cacheKey = JSON.stringify({ filters, bookmark });
-    if (this.activeQueries.has(cacheKey)) {
+    const cacheKey2 = JSON.stringify({ filters, bookmark });
+    if (this.activeQueries.has(cacheKey2)) {
       console.log("Returning in-flight query result (deduplication)");
-      return await this.activeQueries.get(cacheKey);
+      return await this.activeQueries.get(cacheKey2);
     }
     try {
       const globalCache = caches.default;
@@ -6171,20 +6404,20 @@ var _RelayWebSocket = class _RelayWebSocket {
         } else {
           console.log("Returning globally cached query result");
           const result = await globalCached.json();
-          this.queryCache.set(cacheKey, {
+          this.queryCache.set(cacheKey2, {
             result,
             timestamp: Date.now(),
             accessCount: 1,
             lastAccessed: Date.now()
           });
-          this.addToCacheIndex(cacheKey, filters);
+          this.addToCacheIndex(cacheKey2, filters);
           return result;
         }
       }
     } catch (error) {
       console.error("Error checking global cache:", error);
     }
-    const cached = this.queryCache.get(cacheKey);
+    const cached = this.queryCache.get(cacheKey2);
     if (cached && Date.now() - cached.timestamp < this.QUERY_CACHE_TTL) {
       console.log("Returning locally cached query result");
       cached.accessCount++;
@@ -6192,16 +6425,16 @@ var _RelayWebSocket = class _RelayWebSocket {
       return cached.result;
     }
     const queryPromise = queryEvents(filters, bookmark, this.env);
-    this.activeQueries.set(cacheKey, queryPromise);
+    this.activeQueries.set(cacheKey2, queryPromise);
     try {
       const result = await queryPromise;
-      this.queryCache.set(cacheKey, {
+      this.queryCache.set(cacheKey2, {
         result,
         timestamp: Date.now(),
         accessCount: 1,
         lastAccessed: Date.now()
       });
-      this.addToCacheIndex(cacheKey, filters);
+      this.addToCacheIndex(cacheKey2, filters);
       if (this.queryCache.size > this.MAX_CACHE_SIZE) {
         this.cleanupQueryCache();
       }
@@ -6222,7 +6455,7 @@ var _RelayWebSocket = class _RelayWebSocket {
       }
       return result;
     } finally {
-      this.activeQueries.delete(cacheKey);
+      this.activeQueries.delete(cacheKey2);
     }
   }
   cleanupQueryCache() {
@@ -6252,7 +6485,7 @@ var _RelayWebSocket = class _RelayWebSocket {
     }
   }
   // Add cache entry to index for efficient invalidation
-  addToCacheIndex(cacheKey, filters) {
+  addToCacheIndex(cacheKey2, filters) {
     for (const filter of filters) {
       if (filter.kinds) {
         for (const kind of filter.kinds) {
@@ -6260,7 +6493,7 @@ var _RelayWebSocket = class _RelayWebSocket {
           if (!this.queryCacheIndex.has(indexKey)) {
             this.queryCacheIndex.set(indexKey, /* @__PURE__ */ new Set());
           }
-          this.queryCacheIndex.get(indexKey).add(cacheKey);
+          this.queryCacheIndex.get(indexKey).add(cacheKey2);
         }
       }
       if (filter.authors) {
@@ -6269,7 +6502,7 @@ var _RelayWebSocket = class _RelayWebSocket {
           if (!this.queryCacheIndex.has(indexKey)) {
             this.queryCacheIndex.set(indexKey, /* @__PURE__ */ new Set());
           }
-          this.queryCacheIndex.get(indexKey).add(cacheKey);
+          this.queryCacheIndex.get(indexKey).add(cacheKey2);
         }
       }
       for (const [key, values] of Object.entries(filter)) {
@@ -6280,16 +6513,16 @@ var _RelayWebSocket = class _RelayWebSocket {
             if (!this.queryCacheIndex.has(indexKey)) {
               this.queryCacheIndex.set(indexKey, /* @__PURE__ */ new Set());
             }
-            this.queryCacheIndex.get(indexKey).add(cacheKey);
+            this.queryCacheIndex.get(indexKey).add(cacheKey2);
           }
         }
       }
     }
   }
   // Remove cache entry from index
-  removeFromCacheIndex(cacheKey) {
+  removeFromCacheIndex(cacheKey2) {
     for (const [indexKey, cacheKeys] of this.queryCacheIndex.entries()) {
-      cacheKeys.delete(cacheKey);
+      cacheKeys.delete(cacheKey2);
       if (cacheKeys.size === 0) {
         this.queryCacheIndex.delete(indexKey);
       }
@@ -6299,22 +6532,22 @@ var _RelayWebSocket = class _RelayWebSocket {
     const keysToInvalidate = /* @__PURE__ */ new Set();
     const kindKey = `kind:${event.kind}`;
     if (this.queryCacheIndex.has(kindKey)) {
-      for (const cacheKey of this.queryCacheIndex.get(kindKey)) {
-        keysToInvalidate.add(cacheKey);
+      for (const cacheKey2 of this.queryCacheIndex.get(kindKey)) {
+        keysToInvalidate.add(cacheKey2);
       }
     }
     const authorKey = `author:${event.pubkey}`;
     if (this.queryCacheIndex.has(authorKey)) {
-      for (const cacheKey of this.queryCacheIndex.get(authorKey)) {
-        keysToInvalidate.add(cacheKey);
+      for (const cacheKey2 of this.queryCacheIndex.get(authorKey)) {
+        keysToInvalidate.add(cacheKey2);
       }
     }
     for (const tag of event.tags) {
       if (tag.length >= 2) {
         const tagKey = `tag:${tag[0]}:${tag[1]}`;
         if (this.queryCacheIndex.has(tagKey)) {
-          for (const cacheKey of this.queryCacheIndex.get(tagKey)) {
-            keysToInvalidate.add(cacheKey);
+          for (const cacheKey2 of this.queryCacheIndex.get(tagKey)) {
+            keysToInvalidate.add(cacheKey2);
           }
         }
       }
@@ -6335,6 +6568,10 @@ var _RelayWebSocket = class _RelayWebSocket {
     }
     if (url.pathname === "/do-broadcast") {
       return await this.handleDOBroadcast(request);
+    }
+    if (url.pathname === "/allowlist-invalidate") {
+      this.allowlist.invalidate();
+      return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
     }
     const upgradeHeader = request.headers.get("Upgrade");
     if (!upgradeHeader || upgradeHeader !== "websocket") {
@@ -6361,17 +6598,7 @@ var _RelayWebSocket = class _RelayWebSocket {
       ip
     };
     this.sessions.set(sessionId, session);
-    const attachment = {
-      sessionId,
-      bookmark: session.bookmark,
-      host,
-      doName: this.doName,
-      // NIP-42: Persist auth state for hibernation survival
-      authenticatedPubkeys: [],
-      challenge: session.challenge,
-      ip
-    };
-    server.serializeAttachment(attachment);
+    this.attachSession(server, session);
     this.state.acceptWebSocket(server);
     if (this.flags.authRequired && session.challenge) {
       this.sendAuth(server, session.challenge);
@@ -6398,7 +6625,7 @@ var _RelayWebSocket = class _RelayWebSocket {
       if (attachment.doName && this.doName === "unknown") {
         this.doName = attachment.doName;
       }
-      const subscriptions = await this.loadSubscriptions(attachment.sessionId);
+      const subscriptions = await this.restoreSubscriptions(attachment);
       const restoredPubkeys = new Set(attachment.authenticatedPubkeys || []);
       const isAuthenticated = restoredPubkeys.size > 0;
       session = {
@@ -6431,17 +6658,7 @@ var _RelayWebSocket = class _RelayWebSocket {
         parsedMessage = JSON.parse(text);
       }
       await this.handleMessage(session, parsedMessage);
-      const updatedAttachment = {
-        sessionId: session.id,
-        bookmark: session.bookmark,
-        host: session.host,
-        doName: this.doName,
-        hasPaid: session.hasPaid,
-        authenticatedPubkeys: Array.from(session.authenticatedPubkeys),
-        challenge: session.challenge,
-        ip: session.ip
-      };
-      ws.serializeAttachment(updatedAttachment);
+      this.attachSession(ws, session);
     } catch (error) {
       console.error("Error handling message:", error);
       if (error instanceof SyntaxError) {
@@ -6619,7 +6836,8 @@ var _RelayWebSocket = class _RelayWebSocket {
         this.processedEvents.set(event.id, Date.now());
         this.invalidateRelevantCaches(event);
         console.log(`DO ${this.doName} broadcasting event ${event.id}`);
-        await this.broadcastEvent(event);
+        await this.broadcastToLocalSessions(event);
+        this.scheduleBackground(this.broadcastToOtherDOs(event));
       } else {
         this.sendOK(session.webSocket, event.id, false, result.message);
       }
@@ -6692,7 +6910,7 @@ var _RelayWebSocket = class _RelayWebSocket {
       return;
     }
     session.subscriptions.set(subscriptionId, filters);
-    await this.saveSubscriptions(session.id, session.subscriptions);
+    this.attachSession(session.webSocket, session);
     console.log(`New subscription ${subscriptionId} for session ${session.id} on DO ${this.doName}`);
     try {
       const result = await this.getCachedOrQuery(filters, session.bookmark);
@@ -6705,7 +6923,9 @@ var _RelayWebSocket = class _RelayWebSocket {
         this.sendEvent(session.webSocket, subscriptionId, event);
       }
       this.sendEOSE(session.webSocket, subscriptionId);
+      this.persistSubscriptionsIfChanged(session);
     } catch (error) {
+      this.persistSubscriptionsIfChanged(session);
       console.error(`Error processing REQ for subscription ${subscriptionId}:`, error);
       this.sendClosed(session.webSocket, subscriptionId, "error: could not connect to the database");
     }
@@ -6717,7 +6937,8 @@ var _RelayWebSocket = class _RelayWebSocket {
     }
     const deleted = session.subscriptions.delete(subscriptionId);
     if (deleted) {
-      await this.saveSubscriptions(session.id, session.subscriptions);
+      this.attachSession(session.webSocket, session);
+      this.persistSubscriptionsIfChanged(session);
       console.log(`Closed subscription ${subscriptionId} for session ${session.id} on DO ${this.doName}`);
       this.sendClosed(session.webSocket, subscriptionId, "Subscription closed");
     } else {
@@ -6795,10 +7016,6 @@ var _RelayWebSocket = class _RelayWebSocket {
       this.sendOK(session.webSocket, authEvent?.id || "", false, `error: ${error.message}`);
     }
   }
-  async broadcastEvent(event) {
-    await this.broadcastToLocalSessions(event);
-    await this.broadcastToOtherDOs(event);
-  }
   async broadcastToLocalSessions(event) {
     let broadcastCount = 0;
     const activeWebSockets = this.state.getWebSockets();
@@ -6808,7 +7025,7 @@ var _RelayWebSocket = class _RelayWebSocket {
         continue;
       let session = this.sessions.get(attachment.sessionId);
       if (!session) {
-        const subscriptions = await this.loadSubscriptions(attachment.sessionId);
+        const subscriptions = await this.restoreSubscriptions(attachment);
         session = {
           id: attachment.sessionId,
           webSocket: ws,
@@ -6889,8 +7106,16 @@ var _RelayWebSocket = class _RelayWebSocket {
       return isPubkeyAllowed(pubkey);
     if (await this.allowlist.has(pubkey))
       return true;
+    if (this.allowlist.isNegative(pubkey))
+      return false;
     try {
-      return await isPubkeyInAllowlistTable(this.env.RELAY_DATABASE, pubkey);
+      const allowed = await isPubkeyInAllowlistTable(this.env.RELAY_DATABASE, pubkey);
+      if (allowed) {
+        this.allowlist.rememberPositive(pubkey);
+        return true;
+      }
+      this.allowlist.rememberNegative(pubkey);
+      return false;
     } catch (e) {
       console.error("allowlist direct lookup failed:", e);
       return false;

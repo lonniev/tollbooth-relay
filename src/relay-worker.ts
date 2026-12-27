@@ -4,7 +4,8 @@ import * as config from './config';
 import { RelayWebSocket } from './durable-object';
 import { canDeleteEvent, ensureAllowlistTable, parsePubkeyList, resolveRuntimeFlags, syncAllowlist, buildRelayInfo } from './tollbooth';
 import { handleNip86, isNip86Request, nip86Preflight } from './nip86';
-import { handleApexRequest, handleNip05Request as handleTollboothNip05, isApexHost, isNip05Path, nip05Domain } from './nip05';
+import { apexHosts, handleApexRequest, handleNip05Request as handleTollboothNip05, invalidateNip05Cache, isApexHost, isNip05Path, nip05Domain } from './nip05';
+import { cacheKey, headFromCached, matchCached, storeCached } from './edge-cache';
 
 // Import config values
 const {
@@ -654,12 +655,6 @@ async function saveEventToDatabase(event: NostrEvent, env: Env): Promise<{ succe
     }
 
     const session = env.RELAY_DATABASE.withSession('first-primary');
-
-    // Check D1 for duplicate event ID
-    const existingEvent = await session.prepare("SELECT id FROM events WHERE id = ? LIMIT 1").bind(event.id).first();
-    if (existingEvent) {
-      return { success: false, message: "duplicate: event already exists", bookmark: session.getBookmark() ?? undefined };
-    }
 
     // NIP-16: Replaceable events (kinds 0, 3, 10000-19999)
     // Only the latest event (by created_at) for a given (kind, pubkey) should be stored
@@ -1448,7 +1443,7 @@ function buildQuery(filter: NostrFilter): { sql: string; params: any[] } {
 
 // Helper function to handle chunked queries
 async function queryDatabaseChunked(filter: NostrFilter, bookmark: string, env: Env): Promise<{ events: NostrEvent[] }> {
-  const session = env.RELAY_DATABASE.withSession(bookmark);
+  const session = env.RELAY_DATABASE.withSession(bookmark || 'first-unconstrained');
   const allRows = new Map<string, any>(); // Collect rows first, dedupe by ID
 
   // Create a base filter with everything except the large arrays
@@ -1595,8 +1590,9 @@ async function queryDatabaseChunked(filter: NostrFilter, bookmark: string, env: 
 // Query handling
 async function queryEvents(filters: NostrFilter[], bookmark: string, env: Env): Promise<QueryResult> {
   try {
-    console.log(`Processing query with ${filters.length} filters and bookmark: ${bookmark}`);
-    const session = env.RELAY_DATABASE.withSession(bookmark);
+    const sessionBookmark = bookmark || 'first-unconstrained';
+    console.log(`Processing query with ${filters.length} filters and bookmark: ${sessionBookmark}`);
+    const session = env.RELAY_DATABASE.withSession(sessionBookmark);
     const eventSet = new Map<string, NostrEvent>();
 
     // Separate filters into chunked vs batchable
@@ -1650,10 +1646,12 @@ async function queryEvents(filters: NostrFilter[], bookmark: string, env: Env): 
       // Precheck expensive tag queries with COUNT
       const validFilters: NostrFilter[] = [];
       for (const filter of batchableFilters) {
-        // Only precheck if filter has tag filters
+        // Only precheck unbounded tag queries. A bounded LIMIT already caps the SELECT,
+        // so #p gift-wrap REQs take a single D1 round trip instead of COUNT + SELECT.
         const hasTagFilters = Object.keys(filter).some(key => key.startsWith('#'));
+        const boundedLimit = typeof filter.limit === 'number' && filter.limit > 0 && filter.limit <= 500;
 
-        if (hasTagFilters) {
+        if (hasTagFilters && !boundedLimit) {
           const countQuery = buildCountQuery(filter);
           const countResult = await session.prepare(countQuery.sql).bind(...countQuery.params).first() as { count: number } | null;
           const estimatedRows = (countResult?.count as number) || 0;
@@ -1764,8 +1762,38 @@ function handleRelayInfoRequest(request: Request, env: Env): Response {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Headers": "Content-Type, Accept",
       "Access-Control-Allow-Methods": "GET",
+      "Cache-Control": "public, max-age=300, s-maxage=300",
+      "Vary": "Accept",
     }
   });
+}
+
+async function serveCachedRelayInfo(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const key = cacheKey(request, { Accept: 'application/nostr+json' });
+  const cached = await matchCached(key);
+  if (cached) return request.method === 'HEAD' ? headFromCached(cached) : cached;
+  const response = handleRelayInfoRequest(request, env);
+  storeCached(key, response, ctx);
+  return response;
+}
+
+async function invalidateAllowlistCaches(env: Env, requestUrl: URL, names: Array<string | null | undefined> = []): Promise<void> {
+  const hosts = new Set<string>([
+    requestUrl.hostname.toLowerCase(),
+    nip05Domain(env),
+    'relay.tollbooth-dpyc.org',
+    ...apexHosts(env),
+  ]);
+  await invalidateNip05Cache([...hosts], names);
+
+  const endpoints = RelayWebSocket.ALLOWED_ENDPOINTS;
+  await Promise.allSettled(endpoints.map(async doName => {
+    const id = env.RELAY_WEBSOCKET.idFromName(doName);
+    const stub = env.RELAY_WEBSOCKET.get(id);
+    const url = new URL('https://internal/allowlist-invalidate');
+    url.searchParams.set('doName', doName);
+    await stub.fetch(new Request(url.toString(), { method: 'POST' }));
+  }));
 }
 
 function serveLandingPage(env: Env): Response {
@@ -2507,6 +2535,9 @@ async function handleAdminSync(request: Request, env: Env): Promise<Response> {
     return new Response('Not found', { status: 404 });
   }
   const result = await runAllowlistSync(env);
+  if (result.ok) {
+    await invalidateAllowlistCaches(env, new URL(request.url));
+  }
   return new Response(JSON.stringify(result), {
     status: result.ok ? 200 : 502,
     headers: { 'Content-Type': 'application/json' },
@@ -2523,11 +2554,11 @@ export default {
 
       // Tollbooth DPYC: tollbooth-dpyc.org (apex) is only the NIP-05 identity host, served from D1.
       if (isApexHost(url, env)) {
-        return await handleApexRequest(request, env.RELAY_DATABASE as any, env);
+        return await handleApexRequest(request, env.RELAY_DATABASE as any, env, ctx);
       }
       // ...and every host serves the same live NIP-05 document.
       if (isNip05Path(url)) {
-        return await handleTollboothNip05(request, env.RELAY_DATABASE as any, env);
+        return await handleTollboothNip05(request, env.RELAY_DATABASE as any, env, ctx);
       }
 
       if (url.pathname === '/admin/sync-allowlist') {
@@ -2550,7 +2581,12 @@ export default {
           return nip86Preflight();
         }
         if (request.method === 'POST' && isNip86Request(request)) {
-          return await handleNip86(request, env.RELAY_DATABASE as any, { nip05Domain: nip05Domain(env) });
+          return await handleNip86(request, env.RELAY_DATABASE as any, {
+            nip05Domain: nip05Domain(env),
+            onMutation: async info => {
+              await invalidateAllowlistCaches(env, url, info.names ?? []);
+            },
+          });
         }
         if (request.headers.get("Upgrade") === "websocket") {
           // Get Cloudflare location info
@@ -2569,7 +2605,7 @@ export default {
 
           return stub.fetch(new Request(newUrl, request));
         } else if (request.headers.get("Accept") === "application/nostr+json") {
-          return handleRelayInfoRequest(request, env);
+          return await serveCachedRelayInfo(request, env, ctx);
         } else {
           // Initialize database in background
           ctx.waitUntil(
@@ -2593,7 +2629,10 @@ export default {
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
     // Tollbooth DPYC: every cron tick refreshes the allowlist; only the daily tick does maintenance
     try {
-      await runAllowlistSync(env);
+      const sync = await runAllowlistSync(env);
+      if (sync.ok) {
+        await invalidateAllowlistCaches(env, new URL('https://relay.tollbooth-dpyc.org/'));
+      }
     } catch (error) {
       console.error('Allowlist sync threw:', error);
     }

@@ -2,7 +2,7 @@
 # Fork of Nosflare (https://github.com/Spl0itable/nosflare, MIT). See DEPLOY.md before deploying.
 name = "tollbooth-relay"
 account_id = "858dd671dd36a5d62ddb03c1f305c64c"
-compatibility_date = "2025-01-04"
+compatibility_date = "2026-04-01"
 main = "worker.js"
 
 # Custom domain. Needs the tollbooth-dpyc.org zone ACTIVE in the account above

@@ -200,6 +200,7 @@ export interface DurableObjectId {
 export interface DurableObjectState {
   storage: DurableObjectStorage;
   blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T>;
+  waitUntil?(promise: Promise<unknown>): void;
   // WebSocket hibernation methods
   acceptWebSocket(ws: WebSocket): void;
   getWebSockets(): WebSocket[];

@@ -37,6 +37,8 @@ interface SessionAttachment {
   challenge?: string;
   // Tollbooth DPYC: client IP for the open-kind write limiter
   ip?: string;
+  // Subscriptions survive hibernation with the socket; DO storage is a backup.
+  subscriptions?: [string, NostrFilter[]][];
 }
 
 // Cache entry interface with access tracking
@@ -82,7 +84,7 @@ export class RelayWebSocket implements DurableObject {
   private lastActivityTime: number = Date.now();
 
   // Define allowed endpoints
-  private static readonly ALLOWED_ENDPOINTS = [
+  static readonly ALLOWED_ENDPOINTS = [
     'relay-WNAM-primary',  // Western North America
     'relay-ENAM-primary',  // Eastern North America
     'relay-WEUR-primary',  // Western Europe
@@ -111,6 +113,7 @@ export class RelayWebSocket implements DurableObject {
   private flags: RuntimeFlags;
   private allowlist: AllowlistCache;
   private openKindLimiter: FixedWindowLimiter;
+  private persistedSubscriptions = new Map<string, string>();
 
   constructor(state: DurableObjectState, env: Env) {
     this.flags = resolveRuntimeFlags(env);
@@ -176,6 +179,7 @@ export class RelayWebSocket implements DurableObject {
 
     // Clear sessions
     this.sessions.clear();
+    this.persistedSubscriptions.clear();
 
     // Clean up orphaned subscription storage data
     await this.cleanupOrphanedSubscriptions();
@@ -248,6 +252,57 @@ export class RelayWebSocket implements DurableObject {
   private async deleteSubscriptions(sessionId: string): Promise<void> {
     const key = `subs:${sessionId}`;
     await this.state.storage.delete(key);
+    this.persistedSubscriptions.delete(sessionId);
+  }
+
+  private subscriptionSnapshot(subscriptions: Map<string, NostrFilter[]>): string {
+    return JSON.stringify(Array.from(subscriptions.entries()));
+  }
+
+  private attachSession(ws: WebSocket, session: WebSocketSession): void {
+    const attachment: SessionAttachment = {
+      sessionId: session.id,
+      bookmark: session.bookmark,
+      host: session.host,
+      doName: this.doName,
+      hasPaid: session.hasPaid,
+      authenticatedPubkeys: Array.from(session.authenticatedPubkeys),
+      challenge: session.challenge,
+      ip: session.ip,
+      subscriptions: Array.from(session.subscriptions.entries()),
+    };
+    try {
+      ws.serializeAttachment(attachment);
+    } catch (error) {
+      console.error('Failed to serialize session attachment:', error);
+    }
+  }
+
+  private scheduleBackground(promise: Promise<unknown>): void {
+    if (typeof this.state.waitUntil === 'function') {
+      this.state.waitUntil(promise);
+    } else {
+      void promise;
+    }
+  }
+
+  private persistSubscriptionsIfChanged(session: WebSocketSession): void {
+    const snapshot = this.subscriptionSnapshot(session.subscriptions);
+    if (this.persistedSubscriptions.get(session.id) === snapshot) return;
+    this.persistedSubscriptions.set(session.id, snapshot);
+    this.scheduleBackground(
+      this.saveSubscriptions(session.id, session.subscriptions).catch(error => {
+        this.persistedSubscriptions.delete(session.id);
+        console.error('Failed to persist subscriptions:', error);
+      }),
+    );
+  }
+
+  private restoreSubscriptions(attachment: SessionAttachment): Promise<Map<string, NostrFilter[]>> | Map<string, NostrFilter[]> {
+    if (Array.isArray(attachment.subscriptions)) {
+      return new Map(attachment.subscriptions);
+    }
+    return this.loadSubscriptions(attachment.sessionId);
   }
 
   // Payment cache methods
@@ -540,6 +595,11 @@ export class RelayWebSocket implements DurableObject {
       return await this.handleDOBroadcast(request);
     }
 
+    if (url.pathname === '/allowlist-invalidate') {
+      this.allowlist.invalidate();
+      return new Response(JSON.stringify({ ok: true }), { headers: { 'Content-Type': 'application/json' } });
+    }
+
     // Handle WebSocket upgrade
     const upgradeHeader = request.headers.get('Upgrade');
     if (!upgradeHeader || upgradeHeader !== 'websocket') {
@@ -575,19 +635,7 @@ export class RelayWebSocket implements DurableObject {
       ip
     };
     this.sessions.set(sessionId, session);
-
-    // Serialize minimal attachment to the WebSocket
-    const attachment: SessionAttachment = {
-      sessionId,
-      bookmark: session.bookmark,
-      host,
-      doName: this.doName,
-      // NIP-42: Persist auth state for hibernation survival
-      authenticatedPubkeys: [],
-      challenge: session.challenge,
-      ip
-    };
-    server.serializeAttachment(attachment);
+    this.attachSession(server, session);
 
     // Use hibernatable WebSocket accept
     this.state.acceptWebSocket(server);
@@ -628,8 +676,7 @@ export class RelayWebSocket implements DurableObject {
       if (attachment.doName && this.doName === 'unknown') {
         this.doName = attachment.doName;
       }
-      // Load subscriptions from storage
-      const subscriptions = await this.loadSubscriptions(attachment.sessionId);
+      const subscriptions = await this.restoreSubscriptions(attachment);
 
       // Recreate session from attachment (after hibernation)
       // NIP-42: Restore auth state from attachment - auth persists for connection lifetime per spec
@@ -671,19 +718,7 @@ export class RelayWebSocket implements DurableObject {
       }
 
       await this.handleMessage(session, parsedMessage);
-
-      // Update attachment with latest session state (including NIP-42 auth)
-      const updatedAttachment: SessionAttachment = {
-        sessionId: session.id,
-        bookmark: session.bookmark,
-        host: session.host,
-        doName: this.doName,
-        hasPaid: session.hasPaid,
-        authenticatedPubkeys: Array.from(session.authenticatedPubkeys),
-        challenge: session.challenge,
-        ip: session.ip
-      };
-      ws.serializeAttachment(updatedAttachment);
+      this.attachSession(ws, session);
 
     } catch (error) {
       console.error('Error handling message:', error);
@@ -933,9 +968,10 @@ export class RelayWebSocket implements DurableObject {
         // Invalidate relevant query caches
         this.invalidateRelevantCaches(event);
 
-        // Broadcast to all (local + remote)
+        // Fan out locally immediately; remote DOs must not delay the publisher.
         console.log(`DO ${this.doName} broadcasting event ${event.id}`);
-        await this.broadcastEvent(event);
+        await this.broadcastToLocalSessions(event);
+        this.scheduleBackground(this.broadcastToOtherDOs(event));
       } else {
         this.sendOK(session.webSocket, event.id, false, result.message);
       }
@@ -1031,11 +1067,9 @@ export class RelayWebSocket implements DurableObject {
       return;
     }
 
-    // Store subscription
+    // Store subscription in memory + the hibernation attachment. Persist after EOSE.
     session.subscriptions.set(subscriptionId, filters);
-
-    // Save to storage
-    await this.saveSubscriptions(session.id, session.subscriptions);
+    this.attachSession(session.webSocket, session);
 
     console.log(`New subscription ${subscriptionId} for session ${session.id} on DO ${this.doName}`);
 
@@ -1057,8 +1091,10 @@ export class RelayWebSocket implements DurableObject {
 
       // Send EOSE
       this.sendEOSE(session.webSocket, subscriptionId);
+      this.persistSubscriptionsIfChanged(session);
 
     } catch (error: any) {
+      this.persistSubscriptionsIfChanged(session);
       console.error(`Error processing REQ for subscription ${subscriptionId}:`, error);
       this.sendClosed(session.webSocket, subscriptionId, 'error: could not connect to the database');
     }
@@ -1072,8 +1108,8 @@ export class RelayWebSocket implements DurableObject {
 
     const deleted = session.subscriptions.delete(subscriptionId);
     if (deleted) {
-      // Save updated subscriptions to storage
-      await this.saveSubscriptions(session.id, session.subscriptions);
+      this.attachSession(session.webSocket, session);
+      this.persistSubscriptionsIfChanged(session);
 
       console.log(`Closed subscription ${subscriptionId} for session ${session.id} on DO ${this.doName}`);
       this.sendClosed(session.webSocket, subscriptionId, 'Subscription closed');
@@ -1181,14 +1217,6 @@ export class RelayWebSocket implements DurableObject {
     }
   }
 
-  private async broadcastEvent(event: NostrEvent): Promise<void> {
-    // Broadcast to local sessions
-    await this.broadcastToLocalSessions(event);
-
-    // Broadcast to other DOs
-    await this.broadcastToOtherDOs(event);
-  }
-
   private async broadcastToLocalSessions(event: NostrEvent): Promise<void> {
     let broadcastCount = 0;
 
@@ -1202,8 +1230,7 @@ export class RelayWebSocket implements DurableObject {
       // Get or recreate session
       let session = this.sessions.get(attachment.sessionId);
       if (!session) {
-        // Load subscriptions from storage
-        const subscriptions = await this.loadSubscriptions(attachment.sessionId);
+        const subscriptions = await this.restoreSubscriptions(attachment);
 
         // Recreate minimal session for broadcast (restore NIP-42 auth state from attachment)
         session = {
@@ -1298,10 +1325,18 @@ export class RelayWebSocket implements DurableObject {
     if (allowedPubkeys.has(pubkey)) return true;
     if (!this.flags.writeAllowlist) return isPubkeyAllowed(pubkey);
     if (await this.allowlist.has(pubkey)) return true;
+    if (this.allowlist.isNegative(pubkey)) return false;
     // Cache miss: a NIP-86 allowpubkey may have landed in D1 after this DO cached the set,
-    // so confirm against D1 before refusing. A ban still takes effect within the cache TTL.
+    // so confirm against D1 before refusing. Negative misses are cached briefly so repeated
+    // rejected writes do not hit D1 every time. A ban still takes effect within the cache TTL.
     try {
-      return await isPubkeyInAllowlistTable(this.env.RELAY_DATABASE as any, pubkey);
+      const allowed = await isPubkeyInAllowlistTable(this.env.RELAY_DATABASE as any, pubkey);
+      if (allowed) {
+        this.allowlist.rememberPositive(pubkey);
+        return true;
+      }
+      this.allowlist.rememberNegative(pubkey);
+      return false;
     } catch (e) {
       console.error('allowlist direct lookup failed:', e);
       return false;

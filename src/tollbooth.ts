@@ -111,6 +111,16 @@ export function extractNip05Pubkeys(doc: unknown): Map<string, string> {
 export interface D1Like {
   prepare(sql: string): D1StatementLike;
   batch(statements: D1StatementLike[]): Promise<unknown[]>;
+  withSession?(constraint?: string): D1Like;
+}
+
+/** Prefer a read-replica session when the binding supports the Sessions API. */
+export function d1Reader(db: D1Like, bookmark: string = 'first-unconstrained'): D1Like {
+  return typeof db.withSession === 'function' ? db.withSession(bookmark) : db;
+}
+
+export function isMissingTableError(error: unknown): boolean {
+  return /no such table/i.test(String((error as { message?: string } | undefined)?.message || error));
 }
 export interface D1StatementLike {
   bind(...values: unknown[]): D1StatementLike;
@@ -281,7 +291,8 @@ export async function syncAllowlist(db: D1Like, opts: SyncOptions = {}): Promise
 }
 
 export async function loadAllowedPubkeys(db: D1Like): Promise<Set<string>> {
-  const rows = await db.prepare('SELECT pubkey FROM allowed_pubkeys').all<{ pubkey: string }>();
+  const reader = d1Reader(db);
+  const rows = await reader.prepare('SELECT pubkey FROM allowed_pubkeys').all<{ pubkey: string }>();
   return new Set(rows.results.map(r => r.pubkey));
 }
 
@@ -290,16 +301,20 @@ export async function loadAllowedPubkeys(db: D1Like): Promise<Set<string>> {
  * If a refresh fails, the last good set keeps serving. With no good set yet, writes fail closed.
  * If the table is empty on first load (fresh deploy), it runs one sync before answering.
  */
+export const ALLOWLIST_NEGATIVE_TTL_MS = 60_000;
+
 export class AllowlistCache {
   private set: Set<string> | null = null;
   private loadedAt = 0;
   private inflight: Promise<void> | null = null;
+  private negatives = new Map<string, number>();
 
   constructor(
     private readonly loader: () => Promise<Set<string>>,
     private readonly bootstrap: () => Promise<unknown>,
     private readonly ttlMs = 5 * 60 * 1000,
     private readonly now: () => number = () => Date.now(),
+    private readonly negativeTtlMs = ALLOWLIST_NEGATIVE_TTL_MS,
   ) {}
 
   async has(pubkey: string): Promise<boolean> {
@@ -307,8 +322,28 @@ export class AllowlistCache {
     return this.set ? this.set.has(pubkey) : false;
   }
 
+  isNegative(pubkey: string): boolean {
+    const expires = this.negatives.get(pubkey);
+    if (expires === undefined) return false;
+    if (this.now() >= expires) {
+      this.negatives.delete(pubkey);
+      return false;
+    }
+    return true;
+  }
+
+  rememberNegative(pubkey: string): void {
+    this.negatives.set(pubkey, this.now() + this.negativeTtlMs);
+  }
+
+  rememberPositive(pubkey: string): void {
+    this.negatives.delete(pubkey);
+    this.set?.add(pubkey);
+  }
+
   invalidate(): void {
     this.loadedAt = 0;
+    this.negatives.clear();
   }
 
   private async refreshIfStale(): Promise<void> {
@@ -323,6 +358,11 @@ export class AllowlistCache {
           }
           if (next.size > 0 || !this.set) this.set = next;
           this.loadedAt = this.now();
+          if (this.set) {
+            for (const pk of this.negatives.keys()) {
+              if (this.set.has(pk)) this.negatives.delete(pk);
+            }
+          }
         } catch (e) {
           console.error('allowlist load failed; keeping last good set:', e);
           if (this.set) this.loadedAt = this.now() - this.ttlMs + 30_000; // retry in ~30s
@@ -469,6 +509,7 @@ export function buildRelayInfo(base: RelayInfo, flags: RuntimeFlags): RelayInfo 
 
 /** Direct D1 lookup of one pubkey (used to re-check a cache miss after a NIP-86 vouch). */
 export async function isPubkeyInAllowlistTable(db: D1Like, pubkey: string): Promise<boolean> {
-  const rows = await db.prepare('SELECT 1 AS ok FROM allowed_pubkeys WHERE pubkey = ? LIMIT 1').bind(pubkey).all();
+  const reader = d1Reader(db);
+  const rows = await reader.prepare('SELECT 1 AS ok FROM allowed_pubkeys WHERE pubkey = ? LIMIT 1').bind(pubkey).all();
   return rows.results.length > 0;
 }

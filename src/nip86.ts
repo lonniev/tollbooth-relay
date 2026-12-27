@@ -322,6 +322,8 @@ export interface Nip86Options {
   now?: () => number;
   /** NIP-05 domain for setnip05 (NIP05_DOMAIN var); defaults to tollbooth-dpyc.org. */
   nip05Domain?: string;
+  /** Called after a successful allowlist / NIP-05 mutation so caches can be dropped. */
+  onMutation?: (info: { method: string; pubkey?: string; names?: Array<string | null> }) => Promise<void> | void;
 }
 
 export async function handleNip86(request: Request, db: D1Like, opts: Nip86Options = {}): Promise<Response> {
@@ -378,6 +380,17 @@ export async function handleNip86(request: Request, db: D1Like, opts: Nip86Optio
   }
   if ('error' in outcome) {
     return rpcResponse({ ...idPart, error: outcome.error }, outcome.status ?? 200);
+  }
+  if (opts.onMutation && (rpc.method === 'allowpubkey' || rpc.method === 'banpubkey' || rpc.method === 'setnip05')) {
+    const pubkey = typeof params[0] === 'string' ? params[0] : undefined;
+    const resultName = outcome.result && typeof outcome.result === 'object' && outcome.result !== null && 'name' in (outcome.result as object)
+      ? [(outcome.result as { name: string | null }).name]
+      : [];
+    try {
+      await opts.onMutation({ method: rpc.method, pubkey, names: resultName });
+    } catch (error) {
+      console.error('NIP-86 cache invalidation failed:', error);
+    }
   }
   return rpcResponse({ ...idPart, ...outcome });
 }
