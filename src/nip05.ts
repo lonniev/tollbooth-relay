@@ -17,7 +17,8 @@
 //
 // NIP-05 names never grant or limit relay access: authorization is by allowed_pubkeys.source.
 
-import { ensureAllowlistTable, type D1Like } from './tollbooth';
+import { d1Reader, ensureAllowlistTable, isMissingTableError, type D1Like } from './tollbooth';
+import { cacheKey, deleteCachedUrls, headFromCached, matchCached, storeCached, type WaitUntilCtx } from './edge-cache';
 
 export const NIP05_PATH = '/.well-known/nostr.json';
 export const DEFAULT_NIP05_DOMAIN = 'tollbooth-dpyc.org';
@@ -40,9 +41,11 @@ export const NIP05_CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
 };
 
+export const NIP05_CACHE_CONTROL = 'public, max-age=60, s-maxage=60';
+
 export const NIP05_HEADERS: Record<string, string> = {
   'Content-Type': 'application/json; charset=utf-8',
-  'Cache-Control': 'public, max-age=60',
+  'Cache-Control': NIP05_CACHE_CONTROL,
   ...NIP05_CORS_HEADERS,
 };
 
@@ -115,28 +118,56 @@ export interface Nip05Document {
   relays: Record<string, string[]>;
 }
 
-/** Build the NIP-05 document from D1. `name` null/'' means every name. */
-export async function buildNip05Document(db: D1Like, name: string | null, relays: string[]): Promise<Nip05Document> {
-  await ensureAllowlistTable(db);
-  const doc: Nip05Document = { names: {}, relays: {} };
-  let rows: { nip05_name: string; pubkey: string }[];
+async function queryNip05Rows(db: D1Like, name: string | null): Promise<{ nip05_name: string; pubkey: string }[]> {
+  const reader = d1Reader(db);
   if (name !== null && name !== '') {
     const wanted = String(name).trim().toLowerCase();
-    if (!LOCAL_PART.test(wanted)) return doc;
-    rows = (await db
+    if (!LOCAL_PART.test(wanted)) return [];
+    return (await reader
       .prepare('SELECT nip05_name, pubkey FROM allowed_pubkeys WHERE nip05_name = ? LIMIT 1')
       .bind(wanted)
       .all<{ nip05_name: string; pubkey: string }>()).results;
-  } else {
-    rows = (await db
-      .prepare('SELECT nip05_name, pubkey FROM allowed_pubkeys WHERE nip05_name IS NOT NULL ORDER BY nip05_name')
-      .all<{ nip05_name: string; pubkey: string }>()).results;
+  }
+  return (await reader
+    .prepare('SELECT nip05_name, pubkey FROM allowed_pubkeys WHERE nip05_name IS NOT NULL ORDER BY nip05_name')
+    .all<{ nip05_name: string; pubkey: string }>()).results;
+}
+
+/** Build the NIP-05 document from D1. `name` null/'' means every name. */
+export async function buildNip05Document(db: D1Like, name: string | null, relays: string[]): Promise<Nip05Document> {
+  const doc: Nip05Document = { names: {}, relays: {} };
+  let rows: { nip05_name: string; pubkey: string }[];
+  try {
+    rows = await queryNip05Rows(db, name);
+  } catch (error) {
+    if (!isMissingTableError(error)) throw error;
+    await ensureAllowlistTable(db);
+    rows = await queryNip05Rows(db, name);
   }
   for (const r of rows) {
     doc.names[r.nip05_name] = r.pubkey;
     doc.relays[r.pubkey] = relays.slice();
   }
   return doc;
+}
+
+export function nip05CacheUrls(hosts: string[], names: Array<string | null | undefined> = []): string[] {
+  const urls = new Set<string>();
+  for (const host of hosts) {
+    const h = host.trim().toLowerCase();
+    if (!h) continue;
+    urls.add(`https://${h}${NIP05_PATH}`);
+    urls.add(`https://${h}${NIP05_PATH}/`);
+    for (const name of names) {
+      if (!name) continue;
+      urls.add(`https://${h}${NIP05_PATH}?name=${encodeURIComponent(name.toLowerCase())}`);
+    }
+  }
+  return [...urls];
+}
+
+export async function invalidateNip05Cache(hosts: string[], names: Array<string | null | undefined> = []): Promise<void> {
+  await deleteCachedUrls(nip05CacheUrls(hosts, names));
 }
 
 function stripTrailingSlash(pathname: string): string {
@@ -148,12 +179,21 @@ export function isNip05Path(url: URL): boolean {
 }
 
 /** GET/HEAD/OPTIONS /.well-known/nostr.json on any host. */
-export async function handleNip05Request(request: Request, db: D1Like, env: Nip05Vars | undefined): Promise<Response> {
+export async function handleNip05Request(
+  request: Request,
+  db: D1Like,
+  env: Nip05Vars | undefined,
+  ctx?: WaitUntilCtx,
+): Promise<Response> {
   const method = request.method.toUpperCase();
   if (method === 'OPTIONS') return new Response(null, { status: 204, headers: NIP05_CORS_HEADERS });
   if (method !== 'GET' && method !== 'HEAD') {
     return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD, OPTIONS', ...NIP05_CORS_HEADERS } });
   }
+  const key = cacheKey(request);
+  const cached = await matchCached(key);
+  if (cached) return method === 'HEAD' ? headFromCached(cached) : cached;
+
   const url = new URL(request.url);
   const name = url.searchParams.has('name') ? url.searchParams.get('name') : null;
   let doc: Nip05Document;
@@ -167,15 +207,22 @@ export async function handleNip05Request(request: Request, db: D1Like, env: Nip0
     });
   }
   const payload = JSON.stringify(doc, null, 2) + '\n';
-  return new Response(method === 'HEAD' ? null : payload, { status: 200, headers: NIP05_HEADERS });
+  const response = new Response(payload, { status: 200, headers: NIP05_HEADERS });
+  storeCached(key, response, ctx);
+  return method === 'HEAD' ? headFromCached(response) : response;
 }
 
 /** Everything on the apex host: NIP-05, 404 for other /.well-known/*, 301 home for the rest. */
-export async function handleApexRequest(request: Request, db: D1Like, env: Nip05Vars | undefined): Promise<Response> {
+export async function handleApexRequest(
+  request: Request,
+  db: D1Like,
+  env: Nip05Vars | undefined,
+  ctx?: WaitUntilCtx,
+): Promise<Response> {
   const url = new URL(request.url);
   const path = stripTrailingSlash(url.pathname);
   const method = request.method.toUpperCase();
-  if (path === NIP05_PATH) return handleNip05Request(request, db, env);
+  if (path === NIP05_PATH) return handleNip05Request(request, db, env, ctx);
   if (path === '/.well-known' || path.startsWith('/.well-known/')) {
     return new Response('Not Found', { status: 404 });
   }

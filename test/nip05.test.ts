@@ -55,7 +55,7 @@ describe('NIP-05 document served from D1', () => {
     expect(res.status).toBe(200);
     expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
     expect(res.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
-    expect(res.headers.get('Cache-Control')).toBe('public, max-age=60');
+    expect(res.headers.get('Cache-Control')).toBe('public, max-age=60, s-maxage=60');
     expect(Object.keys(body.names)).toEqual(['excalibur', 'lonnie-patron']);
     expect(body.names['lonnie-patron']).toBe(patron.pk);
     expect(body.relays[service.pk]).toEqual(DEFAULT_NIP05_RELAYS);
@@ -110,6 +110,7 @@ describe('NIP-05 document served from D1', () => {
   it('answers 503 (not an empty identity list) when D1 is down', async () => {
     const { db, doc } = await setup();
     await doc(); // table ensured
+    installCacheStub(); // drop the cached document so the next request reaches D1
     db.failNextCalls(1);
     const { res } = await doc();
     expect(res.status).toBe(503);
