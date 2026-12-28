@@ -68,6 +68,7 @@ export interface Env {
   NIP05_APEX_REDIRECT?: string;
   EXTRA_ALLOWED_PUBKEYS?: string;
   GIFT_WRAP_IP_LIMIT_PER_MIN?: string;
+  RETENTION_GIFT_WRAP_DAYS?: string;
   // Secret (wrangler secret put ADMIN_TOKEN); enables POST /admin/sync-allowlist
   ADMIN_TOKEN?: string;
 }

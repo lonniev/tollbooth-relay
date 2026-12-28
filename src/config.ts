@@ -165,11 +165,39 @@ export const excludedRateLimitKinds = new Set<number>([
   // ... kinds to exclude from EVENT rate limiting Ex: 1, 2, 3
 ]);
 
-// Database pruning settings (D1 has a 10GB limit)
+// Database pruning settings (D1 Workers Paid: 10 GB per database, not increasable)
 export const DB_PRUNING_ENABLED = true; // Set to false to disable automatic pruning
-export const DB_SIZE_THRESHOLD_GB = 9; // Start pruning when database exceeds this size (in GB)
+// Size backstop after daily NIP-40 / kind-1059 retention. 1 GB is 10% of the 10 GB D1 cap:
+// well above the ~7-day gift-wrap working set, and early enough that prune can finish
+// before writes fail with "Exceeded maximum DB size".
+export const DB_SIZE_THRESHOLD_GB = 1; // Start pruning when database exceeds this size (in GB)
 export const DB_PRUNE_BATCH_SIZE = 1000; // Number of events to delete per batch
-export const DB_PRUNE_TARGET_GB = 8; // Target size to prune down to (in GB)
+export const DB_PRUNE_TARGET_GB = 0.75; // Target size to prune down to (in GB)
+
+// Kind-1059 gift-wrap age cap (days). Overridden by [vars] RETENTION_GIFT_WRAP_DAYS.
+export const DEFAULT_RETENTION_GIFT_WRAP_DAYS = 7;
+export const GIFT_WRAP_KIND = 1059;
+const DAY_SECONDS = 86_400;
+
+/** NIP-40 expiration tag, unix seconds, or null. Matches performant-relay. */
+export function expirationOf(tags: string[][]): number | null {
+  for (const t of tags) {
+    if (Array.isArray(t) && t[0] === 'expiration' && typeof t[1] === 'string' && /^\d+$/.test(t[1])) {
+      return Number(t[1]);
+    }
+  }
+  return null;
+}
+
+/** Gift-wrap retention window in seconds. Invalid or empty values fall back to 7 days. */
+export function giftWrapRetentionSeconds(daysValue: string | undefined): number {
+  if (daysValue === undefined || daysValue.trim() === '') {
+    return DEFAULT_RETENTION_GIFT_WRAP_DAYS * DAY_SECONDS;
+  }
+  const n = Number(daysValue);
+  const days = Number.isFinite(n) && n > 0 ? n : DEFAULT_RETENTION_GIFT_WRAP_DAYS;
+  return days * DAY_SECONDS;
+}
 
 // Event kinds to preserve during pruning (replaceable events critical for user identity)
 // Kind 0: Profile metadata, Kind 3: Contact list, Kind 10002: Relay list

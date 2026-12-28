@@ -41,6 +41,8 @@ __export(config_exports, {
   DB_PRUNE_TARGET_GB: () => DB_PRUNE_TARGET_GB,
   DB_PRUNING_ENABLED: () => DB_PRUNING_ENABLED,
   DB_SIZE_THRESHOLD_GB: () => DB_SIZE_THRESHOLD_GB,
+  DEFAULT_RETENTION_GIFT_WRAP_DAYS: () => DEFAULT_RETENTION_GIFT_WRAP_DAYS,
+  GIFT_WRAP_KIND: () => GIFT_WRAP_KIND,
   PAY_TO_RELAY_ENABLED: () => PAY_TO_RELAY_ENABLED,
   PUBKEY_RATE_LIMIT: () => PUBKEY_RATE_LIMIT,
   RELAY_ACCESS_PRICE_SATS: () => RELAY_ACCESS_PRICE_SATS,
@@ -60,6 +62,8 @@ __export(config_exports, {
   enableAntiSpam: () => enableAntiSpam,
   enableGlobalDuplicateCheck: () => enableGlobalDuplicateCheck,
   excludedRateLimitKinds: () => excludedRateLimitKinds,
+  expirationOf: () => expirationOf,
+  giftWrapRetentionSeconds: () => giftWrapRetentionSeconds,
   isEventKindAllowed: () => isEventKindAllowed,
   isPubkeyAllowed: () => isPubkeyAllowed,
   isTagAllowed: () => isTagAllowed,
@@ -304,9 +308,30 @@ var excludedRateLimitKinds = /* @__PURE__ */ new Set([
   // ... kinds to exclude from EVENT rate limiting Ex: 1, 2, 3
 ]);
 var DB_PRUNING_ENABLED = true;
-var DB_SIZE_THRESHOLD_GB = 9;
+var DB_SIZE_THRESHOLD_GB = 1;
 var DB_PRUNE_BATCH_SIZE = 1e3;
-var DB_PRUNE_TARGET_GB = 8;
+var DB_PRUNE_TARGET_GB = 0.75;
+var DEFAULT_RETENTION_GIFT_WRAP_DAYS = 7;
+var GIFT_WRAP_KIND = 1059;
+var DAY_SECONDS = 86400;
+function expirationOf(tags) {
+  for (const t of tags) {
+    if (Array.isArray(t) && t[0] === "expiration" && typeof t[1] === "string" && /^\d+$/.test(t[1])) {
+      return Number(t[1]);
+    }
+  }
+  return null;
+}
+__name(expirationOf, "expirationOf");
+function giftWrapRetentionSeconds(daysValue) {
+  if (daysValue === void 0 || daysValue.trim() === "") {
+    return DEFAULT_RETENTION_GIFT_WRAP_DAYS * DAY_SECONDS;
+  }
+  const n = Number(daysValue);
+  const days = Number.isFinite(n) && n > 0 ? n : DEFAULT_RETENTION_GIFT_WRAP_DAYS;
+  return days * DAY_SECONDS;
+}
+__name(giftWrapRetentionSeconds, "giftWrapRetentionSeconds");
 var pruneProtectedKinds = /* @__PURE__ */ new Set([
   0,
   // Profile metadata
@@ -2901,7 +2926,7 @@ var schnorr = /* @__PURE__ */ (() => {
 })();
 
 // src/tollbooth.ts
-var GIFT_WRAP_KIND = 1059;
+var GIFT_WRAP_KIND2 = 1059;
 var DELETION_KIND = 5;
 function parseFlag(value, fallback) {
   if (value === void 0 || value === null)
@@ -3154,7 +3179,7 @@ var _AllowlistCache = class _AllowlistCache {
 __name(_AllowlistCache, "AllowlistCache");
 var AllowlistCache = _AllowlistCache;
 function isOpenWriteKind(kind) {
-  return kind === GIFT_WRAP_KIND || kind === DELETION_KIND;
+  return kind === GIFT_WRAP_KIND2 || kind === DELETION_KIND;
 }
 __name(isOpenWriteKind, "isOpenWriteKind");
 var _FixedWindowLimiter = class _FixedWindowLimiter {
@@ -3197,7 +3222,7 @@ function filterPValues(filter) {
 __name(filterPValues, "filterPValues");
 function giftWrapFilterError(filters) {
   for (const f of filters) {
-    if (Array.isArray(f?.kinds) && f.kinds.includes(GIFT_WRAP_KIND) && filterPValues(f).length === 0) {
+    if (Array.isArray(f?.kinds) && f.kinds.includes(GIFT_WRAP_KIND2) && filterPValues(f).length === 0) {
       return "restricted: kind 1059 (gift wrap) subscriptions require a #p filter";
     }
   }
@@ -3205,7 +3230,7 @@ function giftWrapFilterError(filters) {
 }
 __name(giftWrapFilterError, "giftWrapFilterError");
 function giftWrapVisible(event, filters, authRequired, authenticatedPubkeys) {
-  if (event.kind !== GIFT_WRAP_KIND)
+  if (event.kind !== GIFT_WRAP_KIND2)
     return true;
   const recipients = new Set(event.tags.filter((t) => t[0] === "p" && typeof t[1] === "string").map((t) => t[1]));
   for (const f of filters) {
@@ -3223,7 +3248,7 @@ __name(giftWrapVisible, "giftWrapVisible");
 function canDeleteEvent(target, deleterPubkey) {
   if (target.pubkey === deleterPubkey)
     return true;
-  if (target.kind !== GIFT_WRAP_KIND)
+  if (target.kind !== GIFT_WRAP_KIND2)
     return false;
   let tags = [];
   try {
@@ -3815,8 +3840,14 @@ var {
   DB_SIZE_THRESHOLD_GB: DB_SIZE_THRESHOLD_GB2,
   DB_PRUNE_BATCH_SIZE: DB_PRUNE_BATCH_SIZE2,
   DB_PRUNE_TARGET_GB: DB_PRUNE_TARGET_GB2,
-  pruneProtectedKinds: pruneProtectedKinds2
+  pruneProtectedKinds: pruneProtectedKinds2,
+  expirationOf: expirationOf2,
+  giftWrapRetentionSeconds: giftWrapRetentionSeconds2,
+  GIFT_WRAP_KIND: GIFT_WRAP_KIND3
 } = config_exports;
+var RETENTION_DELETE_BATCH = 40;
+var RETENTION_SELECT_PAGE = 200;
+var RETENTION_MAX_DELETES = 1e5;
 var GLOBAL_MAX_EVENTS = 500;
 var MAX_QUERY_COMPLEXITY = 1e3;
 var CHUNK_SIZE = 500;
@@ -4314,6 +4345,10 @@ function calculateQueryComplexity(filter) {
 __name(calculateQueryComplexity, "calculateQueryComplexity");
 async function processEvent(event, sessionId, env) {
   try {
+    const expiration = expirationOf2(event.tags);
+    if (expiration !== null && expiration <= Math.floor(Date.now() / 1e3)) {
+      return { success: false, message: "invalid: event already expired" };
+    }
     if (event.kind !== 1059 && checkValidNip052 && event.kind !== 0) {
       const isValidNIP05 = await validateNIP05FromKind0(event.pubkey, env);
       if (!isValidNIP05) {
@@ -5994,6 +6029,78 @@ async function getOptimalDO(cf, env, url) {
   return { stub, doName: fallback.name };
 }
 __name(getOptimalDO, "getOptimalDO");
+async function deleteEventIds(session, ids) {
+  let deleted = 0;
+  for (let i = 0; i < ids.length; i += RETENTION_DELETE_BATCH) {
+    const chunk = ids.slice(i, i + RETENTION_DELETE_BATCH);
+    const placeholders = chunk.map(() => "?").join(",");
+    const results = await session.batch([
+      session.prepare(`DELETE FROM tags WHERE event_id IN (${placeholders})`).bind(...chunk),
+      session.prepare(`DELETE FROM content_hashes WHERE event_id IN (${placeholders})`).bind(...chunk),
+      session.prepare(`DELETE FROM event_tags_cache_multi WHERE event_id IN (${placeholders})`).bind(...chunk),
+      session.prepare(`DELETE FROM events WHERE id IN (${placeholders})`).bind(...chunk)
+    ]);
+    deleted += results[3]?.meta?.changes || chunk.length;
+  }
+  return deleted;
+}
+__name(deleteEventIds, "deleteEventIds");
+async function pruneRetention(session, env, nowSeconds = Math.floor(Date.now() / 1e3)) {
+  let expired = 0;
+  let byAge = 0;
+  let cursor = "";
+  try {
+    while (expired + byAge < RETENTION_MAX_DELETES) {
+      const page = await session.prepare(`
+        SELECT e.id, e.tags FROM events e
+        WHERE e.id > ?
+          AND EXISTS (SELECT 1 FROM tags t WHERE t.event_id = e.id AND t.tag_name = 'expiration')
+        ORDER BY e.id ASC
+        LIMIT ?
+      `).bind(cursor, RETENTION_SELECT_PAGE).all();
+      const rows = page.results ?? [];
+      if (rows.length === 0)
+        break;
+      cursor = rows[rows.length - 1].id;
+      const ids = [];
+      for (const row of rows) {
+        try {
+          const tags = JSON.parse(row.tags);
+          const expiration = Array.isArray(tags) ? expirationOf2(tags) : null;
+          if (expiration !== null && expiration <= nowSeconds)
+            ids.push(row.id);
+        } catch {
+        }
+      }
+      if (ids.length > 0)
+        expired += await deleteEventIds(session, ids);
+      if (rows.length < RETENTION_SELECT_PAGE)
+        break;
+    }
+    const giftWrapCutoff = nowSeconds - giftWrapRetentionSeconds2(env.RETENTION_GIFT_WRAP_DAYS);
+    while (expired + byAge < RETENTION_MAX_DELETES) {
+      const page = await session.prepare(`
+        SELECT id FROM events
+        WHERE kind = ? AND created_at < ?
+        ORDER BY created_at ASC
+        LIMIT ?
+      `).bind(GIFT_WRAP_KIND3, giftWrapCutoff, RETENTION_SELECT_PAGE).all();
+      const ids = (page.results ?? []).map((row) => row.id);
+      if (ids.length === 0)
+        break;
+      byAge += await deleteEventIds(session, ids);
+      if (ids.length < RETENTION_SELECT_PAGE)
+        break;
+    }
+  } catch (error) {
+    if (/no such table/i.test(String(error?.message ?? error))) {
+      return { expired: 0, byAge: 0 };
+    }
+    throw error;
+  }
+  return { expired, byAge };
+}
+__name(pruneRetention, "pruneRetention");
 async function getDatabaseSizeBytes(session) {
   try {
     const result = await session.prepare("SELECT 1").run();
@@ -6149,6 +6256,8 @@ var relay_worker_default = {
     console.log("Running scheduled 24hr database maintenance...");
     try {
       const session = env.RELAY_DATABASE.withSession("first-primary");
+      const retention = await pruneRetention(session, env);
+      console.log(`retention prune: ${retention.expired} expired (NIP-40), ${retention.byAge} past retention`);
       if (DB_PRUNING_ENABLED2) {
         const currentSizeBytes = await getDatabaseSizeBytes(session);
         const currentSizeGB = currentSizeBytes / (1024 * 1024 * 1024);
