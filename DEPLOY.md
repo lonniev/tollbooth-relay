@@ -5,7 +5,7 @@
 ## Before you start
 
 1. **Workers Paid ($5/mo)** is on for the account. `wrangler.toml` sets `cpu_ms = 300000`, which Workers Free rejects.
-2. **The `tollbooth-dpyc.org` zone is Active** in the same account (the Gandi nameservers point at Cloudflare). The `relay.tollbooth-dpyc.org` custom domain cannot attach before then. To preview on `*.workers.dev` first, comment out the `routes` block.
+2. **The `tollbooth-dpyc.org` zone is Active** in the same account (the Gandi nameservers point at Cloudflare). The `relay.tollbooth-dpyc.org` custom domain cannot attach before then. `workers_dev` is `false`; preview on the custom domain, not `*.workers.dev`.
 
 ## Deploy in 3 steps
 
@@ -43,6 +43,7 @@ npm run build && npx wrangler deploy
 | `NIP05_APEX_HOSTS` / `NIP05_APEX_REDIRECT` | `tollbooth-dpyc.org` / `https://tollbooth-dpyc.com` | Hosts that act as the identity apex, and where their other paths 301. |
 | `EXTRA_ALLOWED_PUBKEYS` | `""` | Comma-separated hex pubkeys that may always write. |
 | `GIFT_WRAP_IP_LIMIT_PER_MIN` | `"30"` | Open-kind writes per client IP per minute, per regional DO. |
+| `RETENTION_GIFT_WRAP_DAYS` | `"7"` | Kind-1059 gift wraps older than this many days are deleted by the daily cron. |
 
 To add a writer by hand without touching nostr.json, insert a row with `source = 'manual'`. The sync never prunes those rows:
 `npx wrangler d1 execute tollbooth-relay --remote --command "INSERT INTO allowed_pubkeys (pubkey, name, source, updated_at) VALUES ('<hex>', 'note', 'manual', strftime('%s','now'))"`

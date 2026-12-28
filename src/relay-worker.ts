@@ -24,7 +24,16 @@ const {
   DB_PRUNE_BATCH_SIZE,
   DB_PRUNE_TARGET_GB,
   pruneProtectedKinds,
+  expirationOf,
+  giftWrapRetentionSeconds,
+  GIFT_WRAP_KIND,
 } = config;
+
+// D1 allows at most 100 bound parameters per query. 40 ids matches performant-relay
+// and leaves room if a statement ever binds extra values beside the id list.
+const RETENTION_DELETE_BATCH = 40;
+const RETENTION_SELECT_PAGE = 200;
+const RETENTION_MAX_DELETES = 100_000;
 
 // Query optimization constants
 const GLOBAL_MAX_EVENTS = 500;
@@ -615,6 +624,12 @@ function calculateQueryComplexity(filter: NostrFilter): number {
 // Event processing
 async function processEvent(event: NostrEvent, sessionId: string, env: Env): Promise<{ success: boolean; message: string; bookmark?: string }> {
   try {
+    // NIP-40: drop events whose expiration is already in the past (same check as performant-relay).
+    const expiration = expirationOf(event.tags);
+    if (expiration !== null && expiration <= Math.floor(Date.now() / 1000)) {
+      return { success: false, message: 'invalid: event already expired' };
+    }
+
     // NIP-05 validation if enabled (bypassed for kind 1059)
     if (event.kind !== 1059 && checkValidNip05 && event.kind !== 0) {
       const isValidNIP05 = await validateNIP05FromKind0(event.pubkey, env);
@@ -2430,6 +2445,94 @@ async function getOptimalDO(cf: any, env: Env, url: URL): Promise<{ stub: Durabl
 
 // Database pruning helper functions
 
+/** Delete events and the tag / cache / content-hash rows that belong to them. */
+async function deleteEventIds(session: D1DatabaseSession, ids: string[]): Promise<number> {
+  let deleted = 0;
+  for (let i = 0; i < ids.length; i += RETENTION_DELETE_BATCH) {
+    const chunk = ids.slice(i, i + RETENTION_DELETE_BATCH);
+    const placeholders = chunk.map(() => '?').join(',');
+    const results = await session.batch([
+      session.prepare(`DELETE FROM tags WHERE event_id IN (${placeholders})`).bind(...chunk),
+      session.prepare(`DELETE FROM content_hashes WHERE event_id IN (${placeholders})`).bind(...chunk),
+      session.prepare(`DELETE FROM event_tags_cache_multi WHERE event_id IN (${placeholders})`).bind(...chunk),
+      session.prepare(`DELETE FROM events WHERE id IN (${placeholders})`).bind(...chunk),
+    ]);
+    deleted += results[3]?.meta?.changes || chunk.length;
+  }
+  return deleted;
+}
+
+export interface RetentionPruneResult {
+  expired: number;
+  byAge: number;
+}
+
+/**
+ * Daily retention, same order as performant-relay: NIP-40 expirations first, then
+ * kind-1059 events older than RETENTION_GIFT_WRAP_DAYS (default 7). Age is created_at.
+ */
+export async function pruneRetention(
+  session: D1DatabaseSession,
+  env: Env,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<RetentionPruneResult> {
+  let expired = 0;
+  let byAge = 0;
+  let cursor = '';
+
+  try {
+    while (expired + byAge < RETENTION_MAX_DELETES) {
+      const page = await session.prepare(`
+        SELECT e.id, e.tags FROM events e
+        WHERE e.id > ?
+          AND EXISTS (SELECT 1 FROM tags t WHERE t.event_id = e.id AND t.tag_name = 'expiration')
+        ORDER BY e.id ASC
+        LIMIT ?
+      `).bind(cursor, RETENTION_SELECT_PAGE).all();
+
+      const rows = (page.results ?? []) as Array<{ id: string; tags: string }>;
+      if (rows.length === 0) break;
+      cursor = rows[rows.length - 1].id;
+
+      const ids: string[] = [];
+      for (const row of rows) {
+        try {
+          const tags = JSON.parse(row.tags);
+          const expiration = Array.isArray(tags) ? expirationOf(tags) : null;
+          if (expiration !== null && expiration <= nowSeconds) ids.push(row.id);
+        } catch {
+          // Leave rows whose tags JSON cannot be parsed; the size backstop can still collect them.
+        }
+      }
+      if (ids.length > 0) expired += await deleteEventIds(session, ids);
+      if (rows.length < RETENTION_SELECT_PAGE) break;
+    }
+
+    const giftWrapCutoff = nowSeconds - giftWrapRetentionSeconds(env.RETENTION_GIFT_WRAP_DAYS);
+    while (expired + byAge < RETENTION_MAX_DELETES) {
+      const page = await session.prepare(`
+        SELECT id FROM events
+        WHERE kind = ? AND created_at < ?
+        ORDER BY created_at ASC
+        LIMIT ?
+      `).bind(GIFT_WRAP_KIND, giftWrapCutoff, RETENTION_SELECT_PAGE).all();
+
+      const ids = ((page.results ?? []) as Array<{ id: string }>).map(row => row.id);
+      if (ids.length === 0) break;
+      byAge += await deleteEventIds(session, ids);
+      if (ids.length < RETENTION_SELECT_PAGE) break;
+    }
+  } catch (error) {
+    // Landing-page init creates the event tables; a cron tick before that should not fail maintenance.
+    if (/no such table/i.test(String((error as { message?: unknown })?.message ?? error))) {
+      return { expired: 0, byAge: 0 };
+    }
+    throw error;
+  }
+
+  return { expired, byAge };
+}
+
 // Get the current database size in bytes
 async function getDatabaseSizeBytes(session: D1DatabaseSession): Promise<number> {
   try {
@@ -2509,7 +2612,8 @@ export {
   hasPaidForRelay,
   processEvent,
   queryEvents,
-  calculateQueryComplexity
+  calculateQueryComplexity,
+  pruneOldEvents,
 };
 
 // Main worker export with Durable Object
@@ -2643,7 +2747,12 @@ export default {
     try {
       const session = env.RELAY_DATABASE.withSession('first-primary');
 
-      // Check database size and prune if necessary (D1 has a 10GB limit)
+      // NIP-40 expirations, then the kind-1059 age cap. Runs every daily tick,
+      // independent of the size backstop below.
+      const retention = await pruneRetention(session, env);
+      console.log(`retention prune: ${retention.expired} expired (NIP-40), ${retention.byAge} past retention`);
+
+      // Check database size and prune if necessary (D1 Workers Paid cap is 10 GB)
       if (DB_PRUNING_ENABLED) {
         const currentSizeBytes = await getDatabaseSizeBytes(session);
         const currentSizeGB = currentSizeBytes / (1024 * 1024 * 1024);
