@@ -731,6 +731,16 @@ export class RelayWebSocket implements DurableObject {
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
+    // Tollbooth DPYC: answer the client's closing frame. The runtime does not do it for
+    // hibernatable sockets, and a client that waits for it loses seconds on every read.
+    try {
+      // 1005, 1006 and 1015 mean "no code was sent" and may not be sent back.
+      if (code === 1005 || code === 1006 || code === 1015) ws.close();
+      else ws.close(code, reason);
+    } catch {
+      // Already closed.
+    }
+
     const attachment = ws.deserializeAttachment() as SessionAttachment | null;
     if (attachment) {
       console.log(`WebSocket closed: ${attachment.sessionId} on DO ${this.doName}`);

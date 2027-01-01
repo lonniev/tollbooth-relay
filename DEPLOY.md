@@ -42,7 +42,7 @@ npm run build && npx wrangler deploy
 | `NIP05_RELAYS` | the 8 relays of dpyc-community `relays.json` 1.5.0 | Relay list advertised for every name, in order. |
 | `NIP05_APEX_HOSTS` / `NIP05_APEX_REDIRECT` | `tollbooth-dpyc.org` / `https://tollbooth-dpyc.com` | Hosts that act as the identity apex, and where their other paths 301. |
 | `EXTRA_ALLOWED_PUBKEYS` | `""` | Comma-separated hex pubkeys that may always write. |
-| `GIFT_WRAP_IP_LIMIT_PER_MIN` | `"30"` | Open-kind writes per client IP per minute, per regional DO. |
+| `GIFT_WRAP_IP_LIMIT_PER_MIN` | `"600"` | Open-kind writes per client IP per minute, per regional DO. |
 | `RETENTION_GIFT_WRAP_DAYS` | `"7"` | Kind-1059 gift wraps older than this many days are deleted by the daily cron. |
 
 To add a writer by hand without touching nostr.json, insert a row with `source = 'manual'`. The sync never prunes those rows:

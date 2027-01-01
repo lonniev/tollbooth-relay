@@ -59,7 +59,7 @@ export function resolveRuntimeFlags(env: TollboothVars | undefined): RuntimeFlag
     authRequired: parseFlag(e.ENABLE_AUTH, false),
     payToRelay: parseFlag(e.PAY_TO_RELAY_ENABLED, false),
     writeAllowlist: parseFlag(e.WRITE_ALLOWLIST_ENABLED, true),
-    giftWrapIpLimitPerMin: Number.isFinite(limit) && limit > 0 ? limit : 30,
+    giftWrapIpLimitPerMin: Number.isFinite(limit) && limit > 0 ? limit : 600,
   };
 }
 

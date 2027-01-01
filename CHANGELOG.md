@@ -4,6 +4,9 @@
 
 Forked from Nosflare v7.9.45.
 
+- The per-IP limit on open gift wraps and deletions (`GIFT_WRAP_IP_LIMIT_PER_MIN`) is 600 a minute, up from 30. One HomeData home sends 30 wraps in a single burst, so one more device or reader would have lost reports.
+- The relay answers a client's WebSocket closing frame. It never did, so a client that waits for the reply lost up to 3 seconds on every read.
+
 - NIP-40: writes whose `expiration` tag is already in the past are rejected with `OK false` / `invalid: event already expired`. The existing daily cron (`0 0 * * *`) deletes expired events and their `tags`, `event_tags_cache_multi`, and `content_hashes` rows, in batches of 40 ids (D1's bound-parameter cap is 100). Kind 1059 gift wraps older than `RETENTION_GIFT_WRAP_DAYS` (default 7) are deleted on the same tick. `DB_SIZE_THRESHOLD_GB` drops from 9 to 1 (10% of D1's 10 GB cap) and `DB_PRUNE_TARGET_GB` from 8 to 0.75; kinds 0, 3, and 10002 stay protected. `workers_dev = false`.
 
 - Latency: NIP-05 and NIP-11 responses are stored in `caches.default` (`s-maxage` 60s / 300s). NIP-05 no longer runs `ensureAllowlistTable` unless D1 reports a missing table, and admin mutations drop the cached documents. REQ no longer waits on Durable Object storage before EOSE; subscriptions stay in memory and the WebSocket hibernation attachment, then persist asynchronously when the set changes. Bounded `#p` / tag REQs skip the COUNT precheck (one D1 round trip). EVENT fan-out delivers locally before OK returns to waiting on remote DOs; cross-DO broadcast uses `waitUntil`. Duplicate event IDs still return `OK false` / `duplicate: event already exists` via `INSERT OR IGNORE` without a preceding SELECT. Unallowed write pubkeys are negative-cached for 60s. D1 reads keep using Sessions API bookmarks (`first-unconstrained`, then the post-write bookmark). `compatibility_date` is `2026-04-01`.

@@ -95,8 +95,8 @@ describe('AllowlistCache', () => {
 });
 
 describe('runtime flags', () => {
-  it('defaults: AUTH off, pay-to-relay off, allowlist on, 30/min gift-wrap IP limit', () => {
-    expect(resolveRuntimeFlags({})).toEqual({ authRequired: false, payToRelay: false, writeAllowlist: true, giftWrapIpLimitPerMin: 30 });
+  it('defaults: AUTH off, pay-to-relay off, allowlist on, 600/min gift-wrap IP limit', () => {
+    expect(resolveRuntimeFlags({})).toEqual({ authRequired: false, payToRelay: false, writeAllowlist: true, giftWrapIpLimitPerMin: 600 });
   });
   it('flipping ENABLE_AUTH is a one-line change', () => {
     expect(resolveRuntimeFlags({ ENABLE_AUTH: 'true' }).authRequired).toBe(true);

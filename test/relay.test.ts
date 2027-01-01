@@ -202,3 +202,25 @@ describe('pay-to-relay off', () => {
     expect(ok(ws)[0][1]).toMatch(/^blocked: payment required/);
   });
 });
+
+describe('closing handshake', () => {
+  it("answers the client's closing frame, also when it carried no code", async () => {
+    const { relay } = await makeRelay();
+    const close = vi.fn();
+    const ws: any = { close, deserializeAttachment: () => null };
+    await relay.webSocketClose(ws, 1000, 'bye', true);
+    await relay.webSocketClose(ws, 1005, '', true);
+    expect(close.mock.calls).toEqual([[1000, 'bye'], []]);
+  });
+
+  it('still forgets the session when the socket is already closed', async () => {
+    const { relay } = await makeRelay();
+    const { session } = makeSession(relay);
+    const ws: any = {
+      close: () => { throw new Error('already closed'); },
+      deserializeAttachment: () => ({ sessionId: session.id }),
+    };
+    await relay.webSocketClose(ws, 1000, '', true);
+    expect(relay.sessions.has(session.id)).toBe(false);
+  });
+});
