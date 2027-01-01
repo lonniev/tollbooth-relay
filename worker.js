@@ -2946,7 +2946,7 @@ function resolveRuntimeFlags(env) {
     authRequired: parseFlag(e.ENABLE_AUTH, false),
     payToRelay: parseFlag(e.PAY_TO_RELAY_ENABLED, false),
     writeAllowlist: parseFlag(e.WRITE_ALLOWLIST_ENABLED, true),
-    giftWrapIpLimitPerMin: Number.isFinite(limit) && limit > 0 ? limit : 30
+    giftWrapIpLimitPerMin: Number.isFinite(limit) && limit > 0 ? limit : 600
   };
 }
 __name(resolveRuntimeFlags, "resolveRuntimeFlags");
@@ -6778,6 +6778,13 @@ var _RelayWebSocket = class _RelayWebSocket {
     }
   }
   async webSocketClose(ws, code, reason, wasClean) {
+    try {
+      if (code === 1005 || code === 1006 || code === 1015)
+        ws.close();
+      else
+        ws.close(code, reason);
+    } catch {
+    }
     const attachment = ws.deserializeAttachment();
     if (attachment) {
       console.log(`WebSocket closed: ${attachment.sessionId} on DO ${this.doName}`);

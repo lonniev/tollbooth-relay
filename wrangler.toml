@@ -74,6 +74,7 @@ NIP05_APEX_REDIRECT = "https://tollbooth-dpyc.com"
 # Extra hex pubkeys allowed to write (comma separated), e.g. operators not yet in nostr.json.
 EXTRA_ALLOWED_PUBKEYS = ""
 # Open-kind (1059 / 5 from non-allowlisted keys) writes per client IP per minute, per regional DO.
-GIFT_WRAP_IP_LIMIT_PER_MIN = "30"
+# A HomeData home sends one wrap per device per reader in one burst every 5 minutes.
+GIFT_WRAP_IP_LIMIT_PER_MIN = "600"
 # Kind-1059 gift wraps older than this many days are deleted by the daily cron.
 RETENTION_GIFT_WRAP_DAYS = "7"
