@@ -30,6 +30,10 @@ npm run build && npx wrangler deploy
   `curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://relay.tollbooth-dpyc.org/admin/sync-allowlist`
 - Check it: `curl -H 'Accept: application/nostr+json' https://relay.tollbooth-dpyc.org/` should return `"name": "Tollbooth DPYC Relay"` with `auth_required: false` and `payment_required: false`.
 
+## Finding out why a message is missing
+
+Workers Logs are on (`[observability.logs]` in wrangler.toml) and kept for up to 7 days. In the Cloudflare dashboard open Workers & Pages > tollbooth-relay > Logs, pick the time, and search for the event id or for `Event refused`. Each refusal logs its reason; each stored event logs `saved directly to database`. No line at all means the event never reached the relay. The lines hold event ids, pubkeys and, for the per-IP limit, client IPs.
+
 ## Runtime switches (`[vars]` in wrangler.toml, redeploy to apply)
 
 | Var | Default | Meaning |

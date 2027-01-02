@@ -743,7 +743,7 @@ export class RelayWebSocket implements DurableObject {
 
     const attachment = ws.deserializeAttachment() as SessionAttachment | null;
     if (attachment) {
-      console.log(`WebSocket closed: ${attachment.sessionId} on DO ${this.doName}`);
+      console.log(`WebSocket closed: ${attachment.sessionId} on DO ${this.doName} (code ${code}, clean ${wasClean})`);
       this.sessions.delete(attachment.sessionId);
 
       // Clean up stored subscriptions
@@ -1419,6 +1419,8 @@ export class RelayWebSocket implements DurableObject {
 
   private sendOK(ws: WebSocket, eventId: string, status: boolean, message: string): void {
     try {
+      // Every refusal leaves one line with its reason, so a sender's missing message can be traced.
+      if (!status) console.warn(`Event refused: ${eventId || '(no id)'} on DO ${this.doName}: ${message}`);
       const okMessage = ['OK', eventId, status, message || ''];
       ws.send(JSON.stringify(okMessage));
     } catch (error) {

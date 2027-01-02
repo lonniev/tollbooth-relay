@@ -4,6 +4,7 @@
 
 Forked from Nosflare v7.9.45.
 
+- Cloudflare Workers Logs are on (`[observability.logs]`), and every refused event logs its id and reason (`Event refused: ...`). Socket closes log their code. Before this nothing was kept, so a message that missed the relay could not be explained afterwards.
 - The per-IP limit on open gift wraps and deletions (`GIFT_WRAP_IP_LIMIT_PER_MIN`) is 600 a minute, up from 30. One HomeData home sends 30 wraps in a single burst, so one more device or reader would have lost reports.
 - The relay answers a client's WebSocket closing frame. It never did, so a client that waits for the reply lost up to 3 seconds on every read.
 
