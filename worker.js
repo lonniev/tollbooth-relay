@@ -6787,7 +6787,7 @@ var _RelayWebSocket = class _RelayWebSocket {
     }
     const attachment = ws.deserializeAttachment();
     if (attachment) {
-      console.log(`WebSocket closed: ${attachment.sessionId} on DO ${this.doName}`);
+      console.log(`WebSocket closed: ${attachment.sessionId} on DO ${this.doName} (code ${code}, clean ${wasClean})`);
       this.sessions.delete(attachment.sessionId);
       await this.deleteSubscriptions(attachment.sessionId);
       const activeWebSockets = this.state.getWebSockets();
@@ -7285,6 +7285,8 @@ var _RelayWebSocket = class _RelayWebSocket {
   }
   sendOK(ws, eventId, status, message) {
     try {
+      if (!status)
+        console.warn(`Event refused: ${eventId || "(no id)"} on DO ${this.doName}: ${message}`);
       const okMessage = ["OK", eventId, status, message || ""];
       ws.send(JSON.stringify(okMessage));
     } catch (error) {

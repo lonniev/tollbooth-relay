@@ -81,6 +81,25 @@ describe('write allowlist', () => {
   });
 });
 
+describe('refusal log', () => {
+  it('logs the event id and reason for a refused event, and nothing for an accepted one', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { relay } = await makeRelay();
+      const { session } = makeSession(relay);
+      await relay.handleMessage(session, ['EVENT', signEvent(writer.sk, 1)]);
+      expect(warn).not.toHaveBeenCalled();
+      const refused = signEvent(stranger.sk, 1);
+      await relay.handleMessage(session, ['EVENT', refused]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toContain(`Event refused: ${refused.id}`);
+      expect(warn.mock.calls[0][0]).toContain('blocked: pubkey not allowed');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
 describe('open, IP-rate-limited gift wraps', () => {
   it('accepts kind 1059 from any (throwaway) pubkey, limited per client IP', async () => {
     const { relay } = await makeRelay({ GIFT_WRAP_IP_LIMIT_PER_MIN: '3' });

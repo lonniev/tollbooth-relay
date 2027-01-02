@@ -49,8 +49,12 @@ crons = ["0 0 * * *"]
 [limits]
 cpu_ms = 300000
 
+# Workers Logs: keeps the console lines and each request's outcome for up to 7 days, so a missed
+# message can be explained afterwards. Dashboard: Workers & Pages > tollbooth-relay > Logs.
 [observability.logs]
-enabled = false
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
 
 # Runtime flags (strings). No secrets here: ADMIN_TOKEN is set with `wrangler secret put ADMIN_TOKEN`.
 [vars]
